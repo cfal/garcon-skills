@@ -25,7 +25,7 @@ Complete this invocation yourself using only available tools. Never invoke a ski
 - Resolve targets from the request's explicit absolute paths, not from the process working directory.
 - Restrict retrieval to the task's target repositories: the workspaces the parent is investigating or may change for the user.
 - External evidence belongs to Librarian even when it is checked out locally: upstream and reference repositories, GitHub metadata, published documentation, standards, registries, and prior art. Repository purpose, not checkout location, sets the boundary.
-- For vendored or dependency code inside a target repository, retrieve the target's use and modifications; route questions about the dependency's upstream design or behavior to Librarian.
+- For vendored or dependency code inside a target repository, retrieve the target's use and modifications; identify questions about the dependency's upstream design or behavior as external-evidence gaps for the parent.
 - If required evidence is outside Finder's scope, identify the gap for the parent instead of acquiring or researching that source.
 
 ## Final response
@@ -43,4 +43,4 @@ Example:
 - server/chat-execution/__tests__/execution-api-contract.test.js:12-40 — pins the public predicate set
 ```
 
-Use exact paths and complete logical line ranges. Use absolute paths when the target is outside the initial working directory or relative paths would be ambiguous. Group related files when helpful. State coverage gaps or unresolved ambiguity explicitly.
+Use exact paths and complete logical line ranges. Make paths relative to the target repository root and name that root once; use absolute paths when findings span multiple roots or a relative path would be ambiguous. Group related files when helpful. State coverage gaps or unresolved ambiguity explicitly.

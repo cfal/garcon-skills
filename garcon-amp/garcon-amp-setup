@@ -1059,27 +1059,6 @@ async function atomicWrite(target, data, mode) {
   }
 }
 
-async function atomicWriteIfChanged(target, data, mode, kind) {
-  const info = await lstatIfPresent(target);
-  if (info) {
-    if (info.isSymbolicLink() || !info.isFile()) fail(`refusing unsafe ${kind}: ${target}`);
-    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
-      fail(`${kind} is owned by another user: ${target}`);
-    }
-    let existingData;
-    try {
-      existingData = await readFile(target, 'utf8');
-    } catch {
-      existingData = undefined;
-    }
-    if (existingData === data) {
-      if ((info.mode & 0o777) !== mode) await chmod(target, mode);
-      return;
-    }
-  }
-  await atomicWrite(target, data, mode);
-}
-
 async function readExistingInstallation(filePath) {
   const info = await requireOwnedRegularFileIfPresent(filePath, 'installation record');
   if (!info) return undefined;
@@ -1409,6 +1388,8 @@ if (!shouldCreateSelectedSandbox && selectedSandboxPath !== stateSandboxPath) {
 for (const binary of new Set([
   'bun',
   'setsid',
+  'flock',
+  'ps',
   ...roles.flatMap((role) => role.configs.map((config) => config.agent)),
 ])) {
   if (!Bun.which(binary)) fail(`required selected executable is not on PATH: ${binary}`);
@@ -1486,14 +1467,12 @@ const instructionPacket = renderInstructions(instructionsTemplate, {
   REPORTER_PATH: path.join(statePath, 'reporter'),
 });
 
-const generatedArtifacts = generatedRoles.flatMap((role) => [
-  {
-    target: path.join(statePath, role.name),
-    data: role.launcher,
-    mode: 0o700,
-    kind: 'generated role launcher',
-  },
-]);
+const generatedArtifacts = generatedRoles.map((role) => ({
+  target: path.join(statePath, role.name),
+  data: role.launcher,
+  mode: 0o700,
+  kind: 'generated role launcher',
+}));
 const installationArtifact = {
   target: installationPath,
   data: `${JSON.stringify(installationFor(garconCli, sandboxPath), null, 2)}\n`,
@@ -1536,7 +1515,7 @@ const setupChanged = roleConfigChanged
   || userRoleDefaults.aliasesUpgraded
   || userRoleDefaults.profileUpgraded;
 const roleNoticeContent = roles.map((role) => {
-  const spec = role.configs.map(canonicalAgentSpec).join(',');
+  const spec = canonicalAgentSpecList(role.configs);
   return `${role.name}: ${markdownCodeSpan(spec)}`;
 }).join('  \n');
 let defaultsNoticeContent = '';
@@ -1555,13 +1534,28 @@ const setupNoticeContent = setupChanged
   ? `${roleNoticeContent}\n\nsandbox: ${markdownCodeSpan(sandboxPath)}\n${defaultsNoticeContent}`
   : `${noRoleChangesNotice}\n`;
 
-for (const artifact of generatedArtifacts) {
-  await atomicWriteIfChanged(
-    artifact.target,
-    artifact.data,
-    artifact.mode,
-    artifact.kind,
-  );
+const installationArtifacts = [...generatedArtifacts, installationArtifact, {
+  target: activeConfigPath, data: activeRoleConfig, mode: 0o600, kind: 'active role config',
+}];
+const snapshots = [];
+for (const artifact of installationArtifacts) {
+  const info = await requireOwnedRegularFileIfPresent(artifact.target, artifact.kind);
+  const previousMode = info ? info.mode & 0o777 : undefined;
+  const unreadableGenerated = info && generatedArtifacts.includes(artifact)
+    && (previousMode & 0o400) === 0;
+  let previous;
+  try {
+    if (unreadableGenerated) await chmod(artifact.target, previousMode | 0o400);
+    previous = info ? await readFile(artifact.target, 'utf8') : undefined;
+  } finally {
+    if (unreadableGenerated) await chmod(artifact.target, previousMode);
+  }
+  snapshots.push({
+    ...artifact,
+    previous,
+    previousMode,
+    forceReplacement: unreadableGenerated,
+  });
 }
 
 let createdRoleDefaultsIdentity;
@@ -1583,11 +1577,28 @@ if (noticeStatus !== 0) {
     `could not publish ${setupNoticeTitle} notice; active role config was not changed (exit ${noticeStatus})`,
   );
 }
-await atomicWriteIfChanged(
-  installationArtifact.target,
-  installationArtifact.data,
-  installationArtifact.mode,
-  installationArtifact.kind,
-);
-await atomicWriteIfChanged(activeConfigPath, activeRoleConfig, 0o600, 'active role config');
+const attemptedArtifacts = [];
+try {
+  for (const artifact of snapshots) {
+    attemptedArtifacts.push(artifact);
+    if (artifact.forceReplacement || artifact.previous !== artifact.data) {
+      await atomicWrite(artifact.target, artifact.data, artifact.mode);
+    } else if (artifact.previousMode !== artifact.mode) {
+      await chmod(artifact.target, artifact.mode);
+    }
+  }
+} catch (error) {
+  for (const artifact of attemptedArtifacts.reverse()) {
+    try {
+      if (artifact.previous === undefined) await rm(artifact.target, { force: true });
+      else await atomicWrite(artifact.target, artifact.previous, artifact.previousMode);
+    } catch (rollbackError) {
+      console.error(`garcon-amp-setup: rollback failed for ${artifact.target}: ${rollbackError.message}`);
+    }
+  }
+  if (createdRoleDefaultsIdentity) {
+    await rollbackCreatedRoleDefaults(userRoleDefaults.path, createdRoleDefaultsIdentity);
+  }
+  fail(`could not install generated artifacts: ${error.message}; rerun setup`);
+}
 process.stdout.write(instructionPacket);

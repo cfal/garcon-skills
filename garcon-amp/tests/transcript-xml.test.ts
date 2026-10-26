@@ -57,6 +57,89 @@ afterEach(async () => {
 });
 
 describe('canonical Garcon transcript XML scanner', () => {
+  test('reads current renderer preamble snapshots and publication warnings', async () => {
+    // Shapes emitted by Garcon transcript-export/xml.ts and handoff-artifact/xml.ts.
+    const exported = await fixture('preambles.xml', transcript(`    <preambles-applied ordinal="1">
+      <preamble id="policy" title="A &amp; B"/>
+      <preamble id="second" title="Second"/>
+    </preambles-applied>
+    <preambles-updated ordinal="2">
+    </preambles-updated>
+    <command-output ordinal="3" channel="stdout" format="plain">
+      <text>Command output</text>
+    </command-output>
+    <command-result ordinal="4" outcome="success">
+      <text>Command completed</text>
+    </command-result>
+`));
+    const shown = await runCli('show', exported, '--ordinal', '1,2');
+    expect(shown.exitCode).toBe(0);
+    expect(shown.stdout).toContain('attribute:preamble.title\tA & B');
+    expect(shown.stdout).toContain('attribute:preamble.id\tsecond');
+    expect(shown.stdout).not.toContain('unknown-entry-tags');
+    const exportedDoc = await runCli('doc', exported);
+    expect(exportedDoc.exitCode).toBe(0);
+    expect(exportedDoc.stdout).not.toContain('unknown-entry-tags');
+    const handoff = await fixture('publication-gap.xml', `<?xml version="1.0" encoding="UTF-8"?>
+<handoff-artifact version="1" fold="handoff-v1" chat-id="1111222233334444">
+  <chat title="Fixture" agent="codex"/>
+  <publication-gap>Some earlier output was not delivered. Retained command results do not establish complete output. &amp;</publication-gap>
+  <entries>
+    <command-output ordinal="1" channel="stdout" format="plain">
+      <text>Build output</text>
+    </command-output>
+    <command-result ordinal="2" outcome="success">
+      <text>Build complete</text>
+    </command-result>
+  </entries>
+</handoff-artifact>
+`);
+    const doc = await runCli('doc', handoff);
+    expect(doc.exitCode).toBe(0);
+    expect(doc.stdout).toContain('publication-gap\ttext=Some earlier output was not delivered.');
+    expect(doc.stdout).toContain('complete output. &');
+    expect(doc.stdout).not.toContain('unknown-');
+    const commands = await runCli('show', handoff, '--ordinal', '1,2');
+    expect(commands.exitCode).toBe(0);
+    expect(commands.stdout).toContain('Build output');
+    expect(commands.stdout).toContain('Build complete');
+  });
+
+  test('keeps astral characters intact at streaming and paging boundaries', async () => {
+    const prefix = transcript('').split('  </entries>')[0]
+      + '    <assistant ordinal="1">\n      <text>';
+    const padding = 65_526 - Buffer.byteLength(prefix);
+    const file = await fixture('unicode.xml', prefix + 'a'.repeat(padding) + '\u{1f600}' + 'z'.repeat(1024)
+      + '</text>\n    </assistant>\n  </entries>\n</transcript-export>\n');
+    for (const chunkSize of [7, 64 * 1024]) {
+      await scanCanonicalGarconXml(file, {
+        onAreaText(_entry, _area, text) {
+          expect(text.isWellFormed()).toBe(true);
+        },
+      }, { chunkSize });
+    }
+    for (const [offset, expected] of [[padding, '\u{1f600}'], [padding + 1, 'z']] as const) {
+      const shown = await runCli('show', file, '--ordinal', '1', '--part', 'text',
+        '--offset', String(offset), '--max-chars', '1');
+      expect(shown.exitCode).toBe(0);
+      expect(shown.stdout).toContain(`text\t${expected}\tclipped=true`);
+    }
+  });
+
+  test('keeps search snippet context and history on code-point boundaries', async () => {
+    const prefix = transcript('').split('  </entries>')[0]
+      + '    <assistant ordinal="1">\n      <text>';
+    for (const byteOffset of [Buffer.byteLength(prefix), 65_524, 65_526, 65_530, 65_536]) {
+      const padding = 'a'.repeat(byteOffset - Buffer.byteLength(prefix));
+      const file = await fixture(`search-unicode-${byteOffset}.xml`, prefix
+        + `${padding}\u{1f600}X\u{1f600}Z</text>\n    </assistant>\n  </entries>\n</transcript-export>\n`);
+      const found = await runCli('search', file, '--literal', 'X', '--snippet', '1');
+      expect(found.exitCode).toBe(0);
+      expect(found.stdout).toContain('\u{1f600}X\u{1f600}');
+      expect(found.stdout).not.toContain('\ufffd');
+    }
+  });
+
   test('streams decoded areas without confusing escaped markup for entries', async () => {
     const filePath = await fixture('transcript.xml', transcript(`    <user ordinal="2" origin="cli" title="A &amp; B">
       <text>line one

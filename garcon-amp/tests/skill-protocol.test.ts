@@ -23,7 +23,7 @@ describe('skill activation protocol', () => {
     const discoveryStart = skill.indexOf(
       'Setup is required before the first specialist call',
     );
-    const discoveryEnd = skill.indexOf('Run setup from this skill directory');
+    const discoveryEnd = skill.indexOf('\nUse setup overrides only', discoveryStart);
     const discovery = skill.slice(discoveryStart, discoveryEnd);
 
     expect(discoveryStart).toBeGreaterThan(-1);
@@ -45,6 +45,7 @@ describe('skill activation protocol', () => {
       'After a fork or new activation, ignore inherited disclosures, chat IDs, and packets',
       'Never derive an ID from host state, tools, files, searches, sandbox paths, or specialist output',
       'Without one, do not run setup',
+      'Always run from this skill directory',
     ]) {
       expect(discovery).toContain(requiredPhrase);
     }
@@ -60,7 +61,7 @@ describe('skill activation protocol', () => {
     ]) {
       expect(discovery).not.toContain(obsoletePhrase);
     }
-    expect(new TextEncoder().encode(discovery).byteLength).toBeLessThanOrEqual(1_450);
+    expect(new TextEncoder().encode(discovery).byteLength).toBeLessThanOrEqual(1_600);
     expect(skill).toContain('Also rerun setup after mid-run compaction');
   });
 
@@ -81,6 +82,26 @@ describe('skill activation protocol', () => {
     expect(skill).toContain('Own investigation, decisions, implementation, verification');
     expect(skill).toContain('Specialists provide fresh, bounded evidence or advice');
     expect(skill).toContain('never own implementation or delegate');
+  });
+
+  test('restricts parent delegation before setup without restricting ordinary tools', () => {
+    const setupStart = skill.indexOf('## Setup');
+    expect(setupStart).toBeGreaterThan(-1);
+    const bootstrap = skill.slice(0, setupStart);
+    for (const requiredPhrase of [
+      'Start or delegate to agents only through this skill and its generated launchers',
+      'not built-in subagent tools, MCP, delegating skills, generic CLIs, or other agent mechanisms',
+      'If Garcon-Amp is unavailable or inapplicable, work directly',
+      'never substitute another agent mechanism',
+      'The only exception is a different mechanism the user explicitly requests for delegation in the current request',
+      'This exception applies only to the parent; specialists never delegate',
+      'Ordinary non-delegating tools remain allowed within task constraints',
+    ]) {
+      expect(bootstrap).toContain(requiredPhrase);
+    }
+    expect(orchestrator).toContain('Use only these generated launchers for Garcon-Amp specialists');
+    expect(orchestrator).toContain('never their underlying coding-agent CLIs directly');
+    expect(orchestrator).toContain('Other agent delegation is allowed only under the parent-only exception in `SKILL.md`');
   });
 
   test('defines durable parent ownership and result trust', () => {
@@ -135,7 +156,6 @@ describe('skill activation protocol', () => {
         'default-profile',
         '[profile:',
         '[spec-alias]',
-        '--spec',
         '--no-defaults',
         'reviewer',
         'model reasoning',
@@ -145,6 +165,48 @@ describe('skill activation protocol', () => {
         expect(source.toLowerCase()).not.toContain(internalDetail.toLowerCase());
       }
     }
+  });
+
+  test('keeps parent setup and lifecycle operations out of specialist policies', async () => {
+    for (const role of ['ORACLE', 'FINDER', 'LIBRARIAN', 'REPORTER', 'REVIEW']) {
+      const policy = await Bun.file(new URL(`../prompts/${role}.md`, import.meta.url)).text();
+      for (const parentOperation of [
+        '<garcon-get-chat-id',
+        'garcon-amp-setup',
+        'INSTRUCTIONS.md',
+        '--start',
+        '--status',
+        '--kill',
+        'resume-async',
+        '--spec',
+        '--with-default-specs',
+        'parent-only exception',
+        'explicitly requests for delegation',
+      ]) {
+        expect(policy).not.toContain(parentOperation);
+      }
+    }
+  });
+
+  test('scales Oracle advisory sections without weakening review-mode precedence', async () => {
+    const oracle = await Bun.file(new URL('../prompts/ORACLE.md', import.meta.url)).text();
+    expect(oracle).toContain('For a narrow factual question, answer directly');
+    expect(oracle).toContain('use the following sections where they add material information');
+    expect(oracle).toContain('omit empty or redundant sections');
+    expect(oracle).toContain('when estimating implementation work');
+    expect(oracle).toContain("follow that protocol's procedure and report contract instead of the advisory response format below");
+  });
+
+  test('routes one-off Oracle specs through the launcher without changing saved defaults', () => {
+    expect(skill).toContain("use the generated Oracle launcher's `--spec` option after required setup");
+    expect(skill).toContain('do not change saved defaults or rerun setup just to select that call');
+    expect(skill).toContain('explicitly requests a persistent configuration change');
+    expect(orchestrator).toContain("--start --review --spec '<spec-or-alias>' --stdin");
+    expect(orchestrator).toContain('Explicit specs replace defaults for that call');
+    expect(orchestrator).toContain('without `--spec`, use defaults');
+    expect(orchestrator).toContain('Add `--with-default-specs` only when the user wants defaults plus additional specs');
+    expect(orchestrator).toContain('Do not rerun setup or change saved defaults for a one-off selection');
+    expect(orchestrator).toContain('required activation setup still applies');
   });
 
   test('matches installed Garcon protocol constants when available', async () => {

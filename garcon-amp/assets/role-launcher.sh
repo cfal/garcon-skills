@@ -31,6 +31,7 @@ OPENCODE_AGENT_NAME=__OPENCODE_AGENT_NAME__
 OPENCODE_CONFIG_JSON=__OPENCODE_CONFIG_JSON__
 LAUNCHER_PATH="$STATE_PATH/$ROLE"
 RUN_FILE="$STATE_PATH/.$ROLE.run.json"
+LOCK_FILE="$STATE_PATH/.$ROLE.lock"
 RUN_LOG="$STATE_PATH/.$ROLE.run.log"
 RESPONSE_FILE="$STATE_PATH/.$ROLE.last-response"
 PROMPT_FILE="$STATE_PATH/.$ROLE.prompt"
@@ -48,10 +49,10 @@ TITLE_SPEC_LABEL=''
 
 usage() {
   if [[ "$ROLE" == oracle ]]; then
-    printf 'Usage: %s [--review] [--no-defaults] [--spec <spec-or-alias>]... [--] <prompt>\n' "$ROLE" >&2
-    printf '       %s [--review] [--no-defaults] [--spec <spec-or-alias>]... --stdin\n' "$ROLE" >&2
-    printf '       %s --start [--review] [--no-defaults] [--spec <spec-or-alias>]... [--] <prompt>\n' "$ROLE" >&2
-    printf '       %s --start [--review] [--no-defaults] [--spec <spec-or-alias>]... --stdin\n' "$ROLE" >&2
+    printf 'Usage: %s [--review] [--with-default-specs] [--spec <spec-or-alias>]... [--] <prompt>\n' "$ROLE" >&2
+    printf '       %s [--review] [--with-default-specs] [--spec <spec-or-alias>]... --stdin\n' "$ROLE" >&2
+    printf '       %s --start [--review] [--with-default-specs] [--spec <spec-or-alias>]... [--] <prompt>\n' "$ROLE" >&2
+    printf '       %s --start [--review] [--with-default-specs] [--spec <spec-or-alias>]... --stdin\n' "$ROLE" >&2
   elif [[ "$ROLE" == reporter ]]; then
     printf 'Usage: %s <goal>\n' "$ROLE" >&2
     printf '       %s --stdin\n' "$ROLE" >&2
@@ -66,9 +67,13 @@ usage() {
   printf '       %s --status [--wait-ms <0-%s>]   (default: wait until the run settles)\n' \
     "$ROLE" "$STATUS_WAIT_LIMIT_MS" >&2
   printf '       %s --kill\n' "$ROLE" >&2
+  if [[ "$ROLE" == oracle ]]; then
+    printf '\nExplicit --spec values replace configured defaults for this invocation.\nWithout --spec, use configured defaults.\nUse --with-default-specs to include defaults before additional specs.\n' >&2
+  fi
 }
 
 mode=blocking
+run_id=''
 review_mode=0
 user_prompt=''
 reporter_work_path=''
@@ -77,7 +82,7 @@ status_wait_bounded=0
 status_wait_active=0
 prompt_escaped=0
 prompt_from_stdin=0
-no_defaults=0
+with_default_specs=0
 runtime_specs=()
 runtime_spec_labels=()
 configured_specs=()
@@ -85,19 +90,11 @@ configured_spec_labels=()
 reviewer_specs=()
 reviewer_spec_labels=()
 declare -A spec_aliases=()
-reviewer_child_pids=()
+native_child_pids=()
 reviewer_count=1
 reviewer_success_count=1
 run_outcome=finished
 group_title_detail=''
-
-enable_review() {
-  if [[ "$ROLE" != oracle ]]; then
-    printf '%s: --review is only supported by oracle\n' "$ROLE" >&2
-    exit 2
-  fi
-  review_mode=1
-}
 
 require_oracle_option() {
   local option=$1
@@ -134,6 +131,28 @@ case "${1-}" in
     mode=detached
     shift
     ;;
+  --run-blocking) shift ;;
+  *)
+    relay_pid=''
+    relay_interrupted=0
+    relay_termination() {
+      relay_interrupted=1
+      if [[ -n "$relay_pid" ]]; then
+        kill -TERM -- "-$relay_pid" 2>/dev/null || kill -TERM "$relay_pid" 2>/dev/null || true
+      fi
+    }
+    trap relay_termination TERM HUP INT
+    set +m
+    setsid "$LAUNCHER_PATH" --run-blocking "$@" <&0 &
+    relay_pid=$!
+    (( ! relay_interrupted )) || relay_termination
+    while :; do
+      relay_status=0
+      wait "$relay_pid" || relay_status=$?
+      kill -0 "$relay_pid" 2>/dev/null || break
+    done
+    exit "$relay_status"
+    ;;
 esac
 
 if [[ "$mode" == blocking || "$mode" == start || "$mode" == detached ]]; then
@@ -145,7 +164,8 @@ if [[ "$mode" == blocking || "$mode" == start || "$mode" == detached ]]; then
         break
         ;;
       --review)
-        enable_review
+        require_oracle_option --review
+        review_mode=1
         shift
         ;;
       --stdin)
@@ -165,6 +185,15 @@ if [[ "$mode" == blocking || "$mode" == start || "$mode" == detached ]]; then
         runtime_specs+=("$2")
         shift 2
         ;;
+      --with-default-specs)
+        require_oracle_option --with-default-specs
+        if (( with_default_specs )); then
+          usage
+          exit 2
+        fi
+        with_default_specs=1
+        shift
+        ;;
       --run-spec-label)
         if [[ "$mode" != detached ]] || (( $# < 2 )) || [[ "$2" == --* ]]; then
           usage
@@ -173,14 +202,13 @@ if [[ "$mode" == blocking || "$mode" == start || "$mode" == detached ]]; then
         runtime_spec_labels+=("$2")
         shift 2
         ;;
-      --no-defaults)
-        require_oracle_option --no-defaults
-        if (( no_defaults )); then
+      --run-id)
+        if [[ "$mode" != detached ]] || (( $# < 2 )) || [[ ! "$2" =~ ^[a-f0-9-]{36}$ ]]; then
           usage
           exit 2
         fi
-        no_defaults=1
-        shift
+        run_id=$2
+        shift 2
         ;;
       *) break ;;
     esac
@@ -540,10 +568,7 @@ if [[ "$mode" != status && "$mode" != kill ]]; then
     validated_configured_spec_labels+=("${configured_spec_labels[index]}")
   done
 
-  if (( no_defaults )); then
-    reviewer_specs=()
-    reviewer_spec_labels=()
-  else
+  if (( with_default_specs || ${#runtime_specs[@]} == 0 )); then
     reviewer_specs=("${configured_specs[@]}")
     reviewer_spec_labels=("${configured_spec_labels[@]}")
   fi
@@ -582,7 +607,7 @@ if [[ "$mode" != status && "$mode" != kill ]]; then
       fi
     done
     validated_runtime_specs+=("$spec")
-    if (( ! no_defaults )); then
+    if (( with_default_specs )); then
       configured_match=0
       for selected_spec in "${configured_specs[@]}"; do
         if [[ "$spec" == "$selected_spec" ]]; then
@@ -596,11 +621,6 @@ if [[ "$mode" != status && "$mode" != kill ]]; then
     reviewer_spec_labels+=("$spec_label")
   done
   runtime_specs=("${validated_runtime_specs[@]}")
-
-  if (( ${#reviewer_specs[@]} == 0 )); then
-    printf '%s: --no-defaults requires at least one --spec\n' "$ROLE" >&2
-    exit 2
-  fi
 
   reviewer_count=${#reviewer_specs[@]}
   PRIMARY_SPEC=${reviewer_specs[0]}
@@ -620,12 +640,14 @@ if [[ "$mode" != status && "$mode" != kill ]]; then
     fi
   done
   parse_agent_spec "$PRIMARY_SPEC"
+  require_private_directory "$SANDBOX_PATH"
 fi
-require_private_directory "$SANDBOX_PATH"
 
 temporary_files=()
 run_owned=0
 killed_by_signal=0
+native_spawn_active=0
+finalizing=0
 invocation_path=''
 
 create_invocation_path() {
@@ -712,25 +734,38 @@ cleanup() {
 
 on_exit() {
   local status=$?
-  cleanup || true
-  if (( run_owned )); then
-    finalize_run "$status" || true
+  finalizing=1
+  if [[ -n "${run_lock_fd:-}" ]]; then unlock_run_state; fi
+  if terminate_native_children; then
+    cleanup || true
+  else
+    status=1
   fi
+  if (( run_owned )); then
+    if ! finalize_run "$status"; then
+      if (( killed_by_signal )); then
+        # A group signal can interrupt the first state writer as well as the runner.
+        finalize_run 143 || true
+      else
+        (( status != 0 )) || status=1
+      fi
+    fi
+  fi
+  finalizing=0
+  (( ! killed_by_signal )) || status=143
+  exit "$status"
 }
 trap on_exit EXIT
 
-# A terminating signal must produce a deterministic status: without these traps
-# Bash can leave $? at 0 in the EXIT trap after the foreground child is killed,
-# which would report an interrupted consultation as a successful one.
-terminate_reviewer_children() {
+terminate_native_children() {
   local pid attempt alive
-  for pid in "${reviewer_child_pids[@]}"; do
+  for pid in "${native_child_pids[@]}"; do
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
     signal_run TERM "$pid"
   done
   for ((attempt = 0; attempt < 4; attempt++)); do
     alive=0
-    for pid in "${reviewer_child_pids[@]}"; do
+    for pid in "${native_child_pids[@]}"; do
       if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && run_process_group_is_alive "$pid"; then
         alive=1
         break
@@ -740,16 +775,30 @@ terminate_reviewer_children() {
     sleep 0.1 &
     wait $! || true
   done
-  for pid in "${reviewer_child_pids[@]}"; do
+  for pid in "${native_child_pids[@]}"; do
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
     run_process_group_is_alive "$pid" && signal_run KILL "$pid"
   done
-  reviewer_child_pids=()
+  for pid in "${native_child_pids[@]}"; do
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    await_run_exit "$pid" 8
+    if run_process_group_is_alive "$pid"; then
+      printf '%s: native process group remains alive; cleanup deferred\n' "$ROLE" >&2
+      return 1
+    fi
+  done
+  native_child_pids=()
 }
 
+# A terminating signal must produce a deterministic status: without these traps
+# Bash can leave $? at 0 in the EXIT trap after the foreground child is killed,
+# which would report an interrupted consultation as a successful one.
 on_termination_signal() {
   killed_by_signal=1
-  terminate_reviewer_children
+  (( ! native_spawn_active && ! finalizing )) || return 0
+  trap '' TERM HUP INT
+  if [[ -n "${run_lock_fd:-}" ]]; then unlock_run_state; fi
+  terminate_native_children || true
   if (( status_wait_active )); then
     status_wait_active=0
     load_run_state || true
@@ -810,45 +859,79 @@ for (const [key, value] of Object.entries(state)) {
 ' "$RUN_FILE")
 }
 
-update_run_state() {
+lock_run_state() {
+  if [[ -L "$LOCK_FILE" || ( -e "$LOCK_FILE" && ( ! -f "$LOCK_FILE" || ! -O "$LOCK_FILE" ) ) ]]; then
+    printf '%s: unsafe run lock: %s\n' "$ROLE" "$LOCK_FILE" >&2
+    return 1
+  fi
+  exec {run_lock_fd}>"$LOCK_FILE"
+  if chmod 600 "$LOCK_FILE" && flock -x "$run_lock_fd"; then return 0; fi
+  exec {run_lock_fd}>&-
+  unset run_lock_fd
+  return 1
+}
+
+unlock_run_state() {
+  flock -u "$run_lock_fd"
+  exec {run_lock_fd}>&-
+  unset run_lock_fd
+}
+
+write_run_state_locked() {
   local temporary
+  load_run_state
+  [[ -n "$run_id" && "${run_state[runId]:-}" == "$run_id" ]] || return 1
   temporary="$(mktemp "$STATE_PATH/.$ROLE.run.XXXXXX")"
   chmod 600 "$temporary"
-  render_run_state "$RUN_FILE" "$temporary" "$@"
-  mv -f -- "$temporary" "$RUN_FILE"
+  if render_run_state "$RUN_FILE" "$temporary" "$@" && mv -f -- "$temporary" "$RUN_FILE"; then
+    return 0
+  fi
+  rm -f -- "$temporary"
+  return 1
+}
+
+update_run_state() {
+  local status=0
+  lock_run_state || return
+  write_run_state_locked "$@" || status=$?
+  unlock_run_state
+  return "$status"
 }
 
 cleanup_recorded_reporter_work_path() {
   local candidate=$1
   [[ "$ROLE" == reporter && -n "$candidate" ]] || return 0
   remove_reporter_work_path "$candidate" || return
-  update_run_state 'workPath='
 }
 
 cleanup_recorded_invocation_path() {
   local candidate=$1
   [[ -n "$candidate" ]] || return 0
   remove_invocation_path "$candidate" || return
-  update_run_state 'launchPath='
 }
 
 run_is_alive() {
-  local pid=$1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null
+  local pid=$1 process_stat
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r "/proc/$pid/stat" ]]; then
+    IFS= read -r process_stat <"/proc/$pid/stat" || return 1
+    process_stat=${process_stat##*) }
+    [[ "$process_stat" != Z* && "$process_stat" != X* ]] || return 1
+  fi
 }
 
 run_process_group_is_alive() {
-  local pid=$1
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null
+  local pid=$1 group state
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 -- "-$pid" 2>/dev/null || return 1
+  while read -r group state; do
+    if [[ "$group" == "$pid" && "$state" != Z* ]]; then return 0; fi
+  done < <(ps -eo pgid=,stat=)
+  return 1
 }
 
 run_target_is_alive() {
-  local pid=$1 run_mode=$2
-  if [[ "$run_mode" == detached ]]; then
-    run_process_group_is_alive "$pid"
-  else
-    run_is_alive "$pid"
-  fi
+  local pid=$1
+  run_process_group_is_alive "$pid" || run_is_alive "$pid"
 }
 
 run_record_is_alive() {
@@ -858,11 +941,33 @@ run_record_is_alive() {
   }
 }
 
+recorded_children_are_alive() {
+  local child
+  for child in ${run_state[childPids]:-}; do
+    run_process_group_is_alive "$child" && return 0
+  done
+  return 1
+}
+
 claim_run() {
   local claim_mode=$1 claim_pid=$2 claim_status=$3 claim_callback=$4
-  local temporary run_id existing_pid existing_starter_pid starter_pid=''
+  local temporary existing_pid existing_starter_pid starter_pid=''
   [[ "$claim_status" == starting ]] && starter_pid=$$
-  run_id="$(bun -e 'console.log(crypto.randomUUID().slice(0, 6))')"
+  run_id="$(bun -e 'console.log(crypto.randomUUID())')"
+  lock_run_state
+  load_run_state
+  existing_pid="${run_state[pid]:-}"
+  existing_starter_pid="${run_state[starterPid]:-}"
+  if run_record_is_alive "${run_state[status]:-}" "$existing_pid" "$existing_starter_pid" \
+    || run_process_group_is_alive "$existing_pid" \
+    || run_is_alive "${run_state[killerPid]:-}" || recorded_children_are_alive; then
+    unlock_run_state
+    printf '%s: a consultation is already running; use "%s --status --wait-ms 0" or "%s --kill"\n' \
+      "$ROLE" "$LAUNCHER_PATH" "$LAUNCHER_PATH" >&2
+    exit 3
+  fi
+  cleanup_recorded_invocation_path "${run_state[launchPath]:-}"
+  cleanup_recorded_reporter_work_path "${run_state[workPath]:-}"
   temporary="$(mktemp "$STATE_PATH/.$ROLE.run.XXXXXX")"
   chmod 600 "$temporary"
   render_run_state /dev/null "$temporary" \
@@ -875,42 +980,23 @@ claim_run() {
     'finishedAt=' \
     'exitCode=' \
     "responsePath=$RESPONSE_FILE" \
+    'responseRunId=' \
     'responseBytes=' \
     "logPath=$RUN_LOG" \
     "callback=$claim_callback" \
     "review=$review_mode" \
     "reviewers=$reviewer_count" \
-    'launchPath=' \
+    "launchPath=$invocation_path" \
     'workPath='
-  if ln -- "$temporary" "$RUN_FILE" 2>/dev/null; then
-    rm -f -- "$temporary"
-    return 0
-  fi
-
-  load_run_state
-  existing_pid="${run_state[pid]:-}"
-  existing_starter_pid="${run_state[starterPid]:-}"
-  if run_record_is_alive "${run_state[status]:-}" "$existing_pid" "$existing_starter_pid"; then
-    rm -f -- "$temporary"
-    printf '%s: a consultation is already running; use "%s --status --wait-ms 0" or "%s --kill"\n' \
-      "$ROLE" "$LAUNCHER_PATH" "$LAUNCHER_PATH" >&2
-    exit 3
-  fi
-  rm -f -- "$RUN_FILE"
-  if ln -- "$temporary" "$RUN_FILE" 2>/dev/null; then
-    rm -f -- "$temporary"
-    return 0
-  fi
-  rm -f -- "$temporary"
-  printf '%s: could not claim the run lock: %s\n' "$ROLE" "$RUN_FILE" >&2
-  exit 3
+  mv -f -- "$temporary" "$RUN_FILE"
+  unlock_run_state
 }
 
 reset_response_file() {
   rm -f -- "$RESPONSE_FILE"
   : >"$RESPONSE_FILE"
   chmod 600 "$RESPONSE_FILE"
-  update_run_state 'responseBytes=0'
+  update_run_state 'responseBytes=0' "responseRunId=$run_id"
 }
 
 format_elapsed() {
@@ -975,10 +1061,13 @@ console.log(`${prefix}${displayedSpec}${suffix}`);
 }
 
 print_callback_result() {
-  local status=$1 bytes=$2 elapsed=$3 run_id=$4
+  local status=$1 bytes=$2 elapsed=$3 run_id=$4 agent_status=$5
   printf '<garcon-amp-result agent="%s" ref="%s">\n\n' "$ROLE" "$run_id"
   if (( status == 0 )); then
     print_file_with_newline "$RESPONSE_FILE"
+  elif [[ "$agent_status" == 0 && -z "$bytes" && -s "$RESPONSE_FILE" ]]; then
+    printf 'Failed: response byte count unavailable after %s. Retained output: %s. Diagnostics: %s\n' \
+      "$elapsed" "$RESPONSE_FILE" "$RUN_LOG"
   else
     if (( reviewer_count > 1 )); then
       printf 'Failed: all %s reviewers exited without a result after %s; delegated question unanswered. Diagnostics: %s\n' \
@@ -990,24 +1079,27 @@ print_callback_result() {
     else
       printf 'Failed: async %s consultation exited %s after %s; delegated question unanswered. Diagnostics: %s\n' \
         "$ROLE_ACTIVITY_TITLE" "$status" "$elapsed" "$RUN_LOG"
+      if (( bytes > 0 )); then
+        printf '\nPartial output (%s bytes; incomplete):\n\n' "$bytes"
+        print_file_with_newline "$RESPONSE_FILE"
+      fi
     fi
-    if (( reviewer_count == 1 && bytes > 0 )); then
-      printf '\nPartial output (%s bytes; incomplete):\n\n' "$bytes"
-      print_file_with_newline "$RESPONSE_FILE"
+    if [[ -z "$bytes" && -s "$RESPONSE_FILE" ]]; then
+      printf '\nRetained incomplete output (byte count unavailable): %s\n' "$RESPONSE_FILE"
     fi
   fi
   printf '\n\n</garcon-amp-result>\n'
 }
 
 send_callback() {
-  local status=$1 bytes=$2 duration elapsed elapsed_seconds run_id output
+  local status=$1 bytes=$2 agent_status=$3 duration elapsed elapsed_seconds output
   local callback_title fallback_title send_status=0 fallback_status=0
   local -a callback_command callback_presentation
   load_run_state
+  [[ "${run_state[runId]:-}" == "$run_id" ]] || return 1
   elapsed_seconds=$(( ${run_state[finishedAt]:-$EPOCHSECONDS} - ${run_state[startedAt]:-$EPOCHSECONDS} ))
   duration="$(format_response_duration "$elapsed_seconds")"
   elapsed="$(format_elapsed "$elapsed_seconds")"
-  run_id="${run_state[runId]:-unknown}"
   if (( status == 0 )); then
     callback_title="$ROLE_ACTIVITY_TITLE response in $duration (async)"
     callback_presentation=(--color "$ROLE_ACCENT")
@@ -1025,7 +1117,7 @@ send_callback() {
     -
   )
   output="$(
-    print_callback_result "$status" "$bytes" "$elapsed" "$run_id" \
+    print_callback_result "$status" "$bytes" "$elapsed" "$run_id" "$agent_status" \
       | (cd "$GARCON_PATH" && "${callback_command[@]}") 2>&1
   )" || send_status=$?
 
@@ -1051,24 +1143,46 @@ send_callback() {
 }
 
 finalize_run() {
-  local status=$1 bytes=0 final=$run_outcome
-  run_owned=0
+  local status=$1 agent_status=$1 bytes=0 final=$run_outcome count_failed=0
+  local count_signal=$killed_by_signal
+  local -a callback_change=()
   if [[ -s "$RESPONSE_FILE" ]]; then
-    bytes="$(wc -c <"$RESPONSE_FILE")"
+    if ! bytes="$(wc -c <"$RESPONSE_FILE")"; then
+      (( killed_by_signal == count_signal )) || return 1
+      if ! bytes="$(bun -e 'import { statSync } from "node:fs"; console.log(statSync(Bun.argv[1]).size)' "$RESPONSE_FILE")"; then
+        (( killed_by_signal == count_signal )) || return 1
+        bytes=''
+        count_failed=1
+        (( status != 0 )) || status=1
+        printf '%s: response byte count unavailable; retained output: %s\n' "$ROLE" "$RESPONSE_FILE" >&2
+      fi
+    fi
   fi
   (( status == 0 )) || final=failed
-  (( killed_by_signal == 0 )) || final=killed
+  if (( killed_by_signal )); then
+    final=killed
+    status=143
+    callback_change=('callback=skipped')
+  fi
   update_run_state \
     "status=$final" \
     "exitCode=$status" \
     "finishedAt=$EPOCHSECONDS" \
     "responseBytes=$bytes" \
     "launchPath=$invocation_path" \
-    "workPath=$reporter_work_path" || return 1
+    "workPath=$reporter_work_path" "${callback_change[@]}" || return 1
+  # Keep the last signal decision and ownership release in one builtin.
+  if ! (( killed_by_signal == 0 && (run_owned=0, finalizing=0, 1) )); then
+    if [[ "$final" != killed ]]; then
+      update_run_state 'status=killed' 'exitCode=143' 'callback=skipped' || return 1
+    fi
+    (( run_owned=0, finalizing=0, 1 ))
+  fi
   # A killed run needs no callback: whoever signalled it already knows.
   if [[ "$mode" == detached ]] && (( killed_by_signal == 0 )); then
-    send_callback "$status" "$bytes" || true
+    send_callback "$status" "$bytes" "$agent_status" || true
   fi
+  return "$count_failed"
 }
 
 print_run_status() {
@@ -1083,17 +1197,17 @@ print_run_status() {
     reported=died
   fi
   printf 'status: %s\n' "$reported"
-  if [[ "$reported" == running || "$reported" == starting ]]; then
-    if [[ "${run_state[callback]:-}" == pending ]]; then
-      printf 'wait: callback\n'
-    else
-      printf 'wait: blocking\n'
-    fi
+  if [[ "${run_state[callback]:-}" == pending ]] && \
+    run_record_is_alive "${run_state[status]:-}" "$pid" "$starter_pid"; then
+    printf 'wait: callback\n'
+  elif [[ "$reported" == running || "$reported" == starting ]]; then
+    printf 'wait: blocking\n'
   fi
   response_path="${run_state[responsePath]:-$RESPONSE_FILE}"
   case "$reported" in
     finished|partial|failed|killed|died)
-      if [[ -n "${run_state[responseBytes]:-}" && -s "$response_path" ]]; then
+      if [[ -s "$response_path" && ( -n "${run_state[responseBytes]:-}" \
+        || "${run_state[responseRunId]:-}" == "${run_state[runId]}" ) ]]; then
         printf 'response: %s\n' "$response_path"
       fi
       ;;
@@ -1152,42 +1266,78 @@ signal_run() {
 }
 
 await_run_exit() {
-  local pid=$1 run_mode=$2 attempts=$3
-  while (( attempts > 0 )) && run_target_is_alive "$pid" "$run_mode"; do
+  local pid=$1 attempts=$2
+  while (( attempts > 0 )) && run_target_is_alive "$pid"; do
     sleep 0.25
     attempts=$(( attempts - 1 ))
   done
 }
 
 do_kill() {
-  local pid run_mode recorded_launch_path recorded_work_path cleanup_status=0
+  local expected=${1:-} pid starter_pid child children recorded_launch_path recorded_work_path cleanup_status=0
+  lock_run_state
   load_run_state
+  if [[ -z "${run_state[runId]:-}" || ( -n "$expected" && "$expected" != "${run_state[runId]}" ) ]]; then
+    unlock_run_state
+    print_run_status
+    return 0
+  fi
+  run_id=${run_state[runId]}
   pid="${run_state[pid]:-0}"
-  run_mode="${run_state[mode]:-}"
-  if ! run_target_is_alive "$pid" "$run_mode"; then
+  starter_pid="${run_state[starterPid]:-0}"
+  [[ "$starter_pid" != "$$" ]] || starter_pid=0
+  children=${run_state[childPids]:-}
+  write_run_state_locked "killerPid=$$"
+  unlock_run_state
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then signal_run TERM "$pid"; fi
+  if [[ "$starter_pid" =~ ^[1-9][0-9]*$ ]]; then signal_run TERM "$starter_pid"; fi
+  for child in $children; do signal_run TERM "$child"; done
+  await_run_exit "$pid" 4
+  if run_target_is_alive "$pid"; then
+    signal_run KILL "$pid"
+    await_run_exit "$pid" 8
+  fi
+  for child in $children; do
+    await_run_exit "$child" 4
+    if run_process_group_is_alive "$child"; then signal_run KILL "$child"; fi
+    await_run_exit "$child" 8
+  done
+  await_run_exit "$starter_pid" 4
+  if run_target_is_alive "$starter_pid"; then
+    signal_run KILL "$starter_pid"
+    await_run_exit "$starter_pid" 8
+  fi
+  lock_run_state
+  load_run_state
+  if [[ "${run_state[runId]:-}" == "$run_id" ]]; then
+    if run_target_is_alive "$pid" || run_target_is_alive "$starter_pid" \
+      || recorded_children_are_alive; then
+      write_run_state_locked 'killerPid='
+      unlock_run_state
+      printf '%s: consultation processes remain alive; cleanup deferred\n' "$ROLE" >&2
+      return 1
+    fi
     recorded_launch_path="${run_state[launchPath]:-}"
     recorded_work_path="${run_state[workPath]:-}"
-    cleanup_recorded_invocation_path "$recorded_launch_path" || cleanup_status=$?
-    cleanup_recorded_reporter_work_path "$recorded_work_path" || cleanup_status=$?
-    load_run_state
-    print_run_status
-    return "$cleanup_status"
-  fi
-  signal_run TERM "$pid"
-  await_run_exit "$pid" "$run_mode" 4
-  if run_target_is_alive "$pid" "$run_mode"; then
-    signal_run KILL "$pid"
-    await_run_exit "$pid" "$run_mode" 8
-  fi
-  load_run_state
-  recorded_launch_path="${run_state[launchPath]:-}"
-  recorded_work_path="${run_state[workPath]:-}"
-  cleanup_recorded_invocation_path "$recorded_launch_path" || cleanup_status=$?
-  cleanup_recorded_reporter_work_path "$recorded_work_path" || cleanup_status=$?
-  if [[ "${run_state[status]:-}" == running || "${run_state[status]:-}" == starting ]]; then
-    update_run_state 'status=killed' "finishedAt=$EPOCHSECONDS" || true
+    local -a changes=('killerPid=' 'childPids=')
+    if [[ "${run_state[callback]:-}" == pending ]]; then changes+=('callback=skipped'); fi
+    if cleanup_recorded_invocation_path "$recorded_launch_path"; then
+      changes+=('launchPath=')
+    else
+      cleanup_status=$?
+    fi
+    if cleanup_recorded_reporter_work_path "$recorded_work_path"; then
+      changes+=('workPath=')
+    else
+      cleanup_status=$?
+    fi
+    if [[ "${run_state[status]:-}" == running || "${run_state[status]:-}" == starting ]]; then
+      changes+=('status=killed' "finishedAt=$EPOCHSECONDS")
+    fi
+    write_run_state_locked "${changes[@]}"
   fi
   load_run_state
+  unlock_run_state
   print_run_status
   return "$cleanup_status"
 }
@@ -1195,6 +1345,7 @@ do_kill() {
 do_start() {
   local waited=0 pid=''
   local -a detached_command=(setsid "$LAUNCHER_PATH" --run-detached)
+  create_invocation_path
   claim_run start 0 starting pending
   reset_response_file
   printf '%s' "$user_prompt" >"$PROMPT_FILE"
@@ -1204,27 +1355,42 @@ do_start() {
   chmod 600 "$RUN_LOG"
 
   if (( review_mode )); then detached_command+=(--review); fi
-  if (( no_defaults )); then detached_command+=(--no-defaults); fi
+  if (( with_default_specs )); then detached_command+=(--with-default-specs); fi
   for index in "${!runtime_specs[@]}"; do
     detached_command+=(
       --spec "${runtime_specs[index]}"
       --run-spec-label "${runtime_spec_labels[index]}"
     )
   done
-  detached_command+=("$PROMPT_FILE")
-  "${detached_command[@]}" </dev/null >>"$RUN_LOG" 2>&1 &
+  printf '%s' "$user_prompt" >"$invocation_path/prompt"
+  chmod 600 "$invocation_path/prompt"
+  detached_command+=(--run-id "$run_id" "$invocation_path/prompt")
+  lock_run_state
+  load_run_state
+  if [[ "${run_state[runId]:-}" != "$run_id" || "${run_state[status]:-}" != starting \
+    || -n "${run_state[killerPid]:-}" ]]; then
+    unlock_run_state
+    return 1
+  fi
+  # Recorded recovery owns the directory before a runner can inherit it.
+  invocation_path=''
+  "${detached_command[@]}" {run_lock_fd}>&- </dev/null >>"$RUN_LOG" 2>&1 &
+  pid=$!
+  write_run_state_locked "pid=$pid"
+  unlock_run_state
 
   while (( waited < 200 )); do
     load_run_state
-    pid="${run_state[pid]:-0}"
-    if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ "${run_state[runId]:-}" != "$run_id" ]]; then return 1; fi
+    if [[ "${run_state[mode]:-}" == detached ]]; then
       break
     fi
+    if [[ "${run_state[status]:-}" != starting ]] || ! run_is_alive "$pid"; then break; fi
     sleep 0.1
     waited=$(( waited + 1 ))
   done
-  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
-    rm -f -- "$RUN_FILE"
+  if [[ "${run_state[mode]:-}" != detached ]]; then
+    do_kill "$run_id" >/dev/null || true
     printf '%s: detached consultation did not start; see %s\n' "$ROLE" "$RUN_LOG" >&2
     exit 1
   fi
@@ -1232,12 +1398,18 @@ do_start() {
 }
 
 adopt_run() {
-  if [[ ! -s "$RUN_FILE" ]]; then
-    printf '%s: detached run state is missing: %s\n' "$ROLE" "$RUN_FILE" >&2
+  lock_run_state
+  load_run_state
+  if [[ -z "$run_id" || "${run_state[runId]:-}" != "$run_id" \
+    || "${run_state[status]:-}" != starting || "${run_state[pid]:-}" != "$$" \
+    || -n "${run_state[killerPid]:-}" ]]; then
+    unlock_run_state
+    printf '%s: detached run is no longer the claimed invocation\n' "$ROLE" >&2
     exit 1
   fi
-  create_invocation_path
-  update_run_state \
+  invocation_path=${run_state[launchPath]}
+  INVOCATION_PATH=$invocation_path
+  write_run_state_locked \
     "pid=$$" \
     'starterPid=' \
     'status=running' \
@@ -1246,6 +1418,7 @@ adopt_run() {
     "review=$review_mode" \
     "reviewers=$reviewer_count" \
     "launchPath=$invocation_path"
+  unlock_run_state
   run_owned=1
 }
 
@@ -1361,7 +1534,7 @@ Private artifact directory (removed when this run ends): %s
 Garcon CLI command: %s
 Transcript query path: %s
 
-The parent/orchestrator owns the user task, decisions, implementation, final verification, and user communication. Put transient files only in the private artifact directory and leave them there for launcher cleanup. No follow-up is available. Return one complete result.
+The parent owns decisions and implementation. Put transient files only in the private artifact directory and leave them there for launcher cleanup. No follow-up is available. Return one complete result.
 
 Goal:
 %s' \
@@ -1372,9 +1545,9 @@ else
 Launch-only working directory (removed when this run ends): %s
 Shared sandbox directory: %s
 
-Treat this request as self-contained. The parent/orchestrator owns the user task, all intended changes to the target repository, integration, final verification, and user communication.
+Treat this request as self-contained. The parent owns decisions and all intended changes to the target repository.
 
-You may read any path available to the current OS user. The parent and every Garcon-Amp specialist for this chat share the sandbox. Reuse any checkout, source, or artifact named in the request or already present there; never duplicate one that is safe and usable for the requested operation. Only when the role prompt permits investigative writes, put them in the shared sandbox and give new artifacts distinct names. Acquire any source only when the role prompt permits it, the current request requires it, and no available source is safe and usable for that permitted operation; keep it at an absolute path in the shared sandbox and report its origin and path. Do not intentionally modify the target repository or its Git state.
+You may read any path available to the current OS user. The parent and every Garcon-Amp specialist for this chat share the sandbox. Reuse any checkout, source, or artifact named in the request or already present there; never duplicate one that is safe and usable for the requested operation. Only when the role prompt permits investigative writes, put them in the shared sandbox or a scratch directory the parent explicitly designates and give new artifacts distinct names. Acquire any source only when the role prompt permits it, the current request requires it, and no available source is safe and usable for that permitted operation; keep it at an absolute path in the shared sandbox and report its origin and path. Do not intentionally modify the target repository or its Git state.
 
 Do not put artifacts or target checkouts in the launch-only directory. Return a complete result; no one can answer questions during this invocation.
 
@@ -1409,7 +1582,7 @@ if (( review_mode )); then
     printf '%s: review prompt is unavailable: %s\n' "$ROLE" "$REVIEW_PROMPT_PATH" >&2
     exit 1
   fi
-  policy_prompt_path="$(mktemp "$STATE_PATH/.$ROLE.policy.XXXXXX")"
+  policy_prompt_path="$(mktemp "$invocation_path/.$ROLE.policy.XXXXXX")"
   temporary_files+=("$policy_prompt_path")
   chmod 600 "$policy_prompt_path"
   {
@@ -1541,8 +1714,8 @@ run_codex() {
 
   if [[ "$ROLE" == finder ]]; then sandbox_mode=read-only; fi
 
-  events_file="$(mktemp "$STATE_PATH/.$ROLE.$AGENT.events.XXXXXX")"
-  response_file="$(mktemp "$STATE_PATH/.$ROLE.$AGENT.response.XXXXXX")"
+  events_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.events.XXXXXX")"
+  response_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.response.XXXXXX")"
   temporary_files+=("$events_file" "$response_file")
   chmod 600 "$events_file" "$response_file"
 
@@ -1690,6 +1863,7 @@ run_pi() {
     --no-prompt-templates
     --no-themes
     --no-context-files
+    --no-mcp
     --append-system-prompt "$policy_prompt_path"
     --no-approve
   )
@@ -1739,19 +1913,19 @@ run_opencode() {
     --format json
   )
 
-  events_file="$(mktemp "$STATE_PATH/.$ROLE.$AGENT.events.XXXXXX")"
+  events_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.events.XXXXXX")"
   temporary_files+=("$events_file")
   chmod 600 "$events_file"
-  export_file="$(mktemp "$SANDBOX_PATH/.$ROLE.$AGENT.export.XXXXXX")"
+  export_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.export.XXXXXX")"
   temporary_files+=("$export_file")
   chmod 600 "$export_file"
-  export_error_file="$(mktemp "$STATE_PATH/.$ROLE.$AGENT.export-error.XXXXXX")"
+  export_error_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.export-error.XXXXXX")"
   temporary_files+=("$export_error_file")
   chmod 600 "$export_error_file"
-  response_file="$(mktemp "$STATE_PATH/.$ROLE.$AGENT.response.XXXXXX")"
+  response_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.response.XXXXXX")"
   temporary_files+=("$response_file")
   chmod 600 "$response_file"
-  session_file="$(mktemp "$STATE_PATH/.$ROLE.$AGENT.session.XXXXXX")"
+  session_file="$(mktemp "$invocation_path/.$ROLE.$AGENT.session.XXXXXX")"
   temporary_files+=("$session_file")
   chmod 600 "$session_file"
 
@@ -1923,40 +2097,66 @@ run_selected_agent() {
   esac
 }
 
+begin_native_child() {
+  # Do not let a child execute until its process group is recorded for recovery.
+  exec {run_lock_fd}>&-
+  unset run_lock_fd
+  lock_run_state || return
+  load_run_state
+  if [[ "${run_state[runId]:-}" != "$run_id" || "${run_state[status]:-}" != running \
+    || -n "${run_state[killerPid]:-}" \
+    || " ${run_state[childPids]:-} " != *" $BASHPID "* ]] || ! run_is_alive "$$"; then
+    unlock_run_state
+    return 1
+  fi
+  unlock_run_state
+}
+
 run_oracle_group() {
   local index status successes=0
   local -a response_files=() error_files=() child_statuses=()
 
   for index in "${!reviewer_specs[@]}"; do
-    response_files[index]="$(mktemp "$STATE_PATH/.$ROLE.reviewer-response.XXXXXX")"
+    response_files[index]="$(mktemp "$invocation_path/.$ROLE.reviewer-response.XXXXXX")"
     temporary_files+=("${response_files[index]}")
     chmod 600 "${response_files[index]}"
-    error_files[index]="$(mktemp "$STATE_PATH/.$ROLE.reviewer-error.XXXXXX")"
+    error_files[index]="$(mktemp "$invocation_path/.$ROLE.reviewer-error.XXXXXX")"
     temporary_files+=("${error_files[index]}")
     chmod 600 "${error_files[index]}"
   done
 
-  reviewer_child_pids=()
+  native_child_pids=()
   # Separate reviewer process groups let the launcher reap native descendants on termination.
+  lock_run_state || return
+  native_spawn_active=1
   set -m
   for index in "${!reviewer_specs[@]}"; do
     (
       child_temporary_start=${#temporary_files[@]}
       trap 'remove_temporary_files_from "$child_temporary_start"' EXIT
+      begin_native_child || exit 1
       parse_agent_spec "${reviewer_specs[index]}"
       run_selected_agent
     ) >"${response_files[index]}" 2>"${error_files[index]}" &
-    reviewer_child_pids[index]=$!
+    native_child_pids[index]=$!
   done
   set +m
+  if ! write_run_state_locked "childPids=${native_child_pids[*]}"; then
+    native_spawn_active=0
+    unlock_run_state
+    terminate_native_children
+    return 1
+  fi
+  native_spawn_active=0
+  (( ! killed_by_signal )) || on_termination_signal
+  unlock_run_state
 
-  for index in "${!reviewer_child_pids[@]}"; do
-    if wait "${reviewer_child_pids[index]}"; then
+  for index in "${!native_child_pids[@]}"; do
+    if wait "${native_child_pids[index]}"; then
       status=0
     else
       status=$?
     fi
-    reviewer_child_pids[index]=''
     if (( status == 0 )) && ! grep -q '[^[:space:]]' "${response_files[index]}"; then
       printf '%s: reviewer %s completed without a final response\n' \
         "$ROLE" "$((index + 1))" >>"${error_files[index]}"
@@ -1964,6 +2164,8 @@ run_oracle_group() {
     fi
     child_statuses[index]=$status
   done
+  terminate_native_children || return 1
+  update_run_state 'childPids=' || return
 
   : >"$RESPONSE_FILE"
   if [[ "$mode" == detached ]]; then
@@ -2009,8 +2211,36 @@ run_oracle_group() {
   fi
 }
 
+run_single_agent() {
+  local status=0
+  lock_run_state || return
+  native_spawn_active=1
+  set -m
+  (
+    child_temporary_start=${#temporary_files[@]}
+    trap 'remove_temporary_files_from "$child_temporary_start"' EXIT
+    begin_native_child || exit 1
+    run_selected_agent
+  ) >"$RESPONSE_FILE" &
+  native_child_pids=($!)
+  set +m
+  if ! write_run_state_locked "childPids=${native_child_pids[*]}"; then
+    native_spawn_active=0
+    unlock_run_state
+    terminate_native_children
+    return 1
+  fi
+  native_spawn_active=0
+  (( ! killed_by_signal )) || on_termination_signal
+  unlock_run_state
+  wait "${native_child_pids[0]}" || status=$?
+  terminate_native_children || return 1
+  update_run_state 'childPids=' || return
+  return "$status"
+}
+
 request_row_status=0
-request_file="$(mktemp "$STATE_PATH/.$ROLE.request.XXXXXX")"
+request_file="$(mktemp "$invocation_path/.$ROLE.request.XXXXXX")"
 temporary_files+=("$request_file")
 chmod 600 "$request_file"
 printf '%s' "$user_prompt" >"$request_file"
@@ -2018,6 +2248,7 @@ add_transcript_rows "$request_title" "$request_file" \
   || request_row_status=$?
 if (( request_row_status != 0 )); then
   printf '%s: request row failed; specialist was not invoked\n' "$ROLE" >&2
+  (( request_row_status == 3 )) && request_row_status=1
   exit "$request_row_status"
 fi
 
@@ -2025,22 +2256,25 @@ agent_status=0
 if (( reviewer_count > 1 )); then
   run_oracle_group || agent_status=$?
 else
-  run_selected_agent >"$RESPONSE_FILE" || agent_status=$?
+  run_single_agent || agent_status=$?
 fi
 
-if ! cleanup_invocation_path; then
-  agent_status=1
-fi
-if [[ "$ROLE" == reporter ]]; then
-  if ! cleanup_reporter_work_path; then
+if terminate_native_children; then
+  if ! cleanup_invocation_path; then
     agent_status=1
   fi
+  if [[ "$ROLE" == reporter ]] && ! cleanup_reporter_work_path; then
+    agent_status=1
+  fi
+else
+  agent_status=1
 fi
 
 if (( agent_status != 0 )); then
   if [[ -s "$RESPONSE_FILE" ]]; then
     print_file_with_newline "$RESPONSE_FILE"
   fi
+  (( agent_status == 3 )) && agent_status=1
   exit "$agent_status"
 fi
 if ! grep -q '[^[:space:]]' "$RESPONSE_FILE"; then
@@ -2065,5 +2299,6 @@ fi
 print_file_with_newline "$RESPONSE_FILE"
 if (( response_row_status != 0 )); then
   printf '%s: response row failed after the specialist completed\n' "$ROLE" >&2
+  (( response_row_status == 3 )) && response_row_status=1
   exit "$response_row_status"
 fi

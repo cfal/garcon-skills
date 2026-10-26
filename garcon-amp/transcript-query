@@ -109,6 +109,24 @@ interface PendingMatch {
   remaining: number;
 }
 
+function contextStart(text: string, end: number, count: number): number {
+  let start = end;
+  while (start > 0 && count-- > 0) {
+    start -= 1;
+    const unit = text.charCodeAt(start);
+    if (unit >= 0xdc00 && unit <= 0xdfff && start > 0) start -= 1;
+  }
+  return start;
+}
+
+function contextEnd(text: string, start: number, count: number): number {
+  let end = start;
+  while (end < text.length && count-- > 0) {
+    end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+  }
+  return end;
+}
+
 class StreamingLiteralMatcher {
   private history = '';
   private pending: PendingMatch[] = [];
@@ -134,21 +152,22 @@ class StreamingLiteralMatcher {
     for (;;) {
       const at = searched.indexOf(this.needle, from);
       if (at < 0) break;
-      const absoluteAt = this.consumed - previousHistory.length + at;
       const end = at + this.needle.length;
-      const suffix = window.slice(end, end + this.context);
+      const start = contextStart(window, at, this.context);
+      const suffixEnd = contextEnd(window, end, this.context);
+      const suffix = window.slice(end, suffixEnd);
       const match: PendingMatch = {
-        prefix: window.slice(Math.max(0, at - this.context), end),
-        prefixClipped: absoluteAt > this.context,
+        prefix: window.slice(start, end),
+        prefixClipped: this.consumed - previousHistory.length + start > 0,
         suffix,
-        remaining: this.context - suffix.length,
+        remaining: this.context - Array.from(suffix).length,
       };
-      if (window.length - end > this.context) this.emit(match, true);
+      if (window.length > suffixEnd) this.emit(match, true);
       else this.pending.push(match);
       from = at + 1;
     }
     const historySize = this.context + Math.max(0, this.needle.length - 1);
-    this.history = window.slice(Math.max(0, window.length - historySize));
+    this.history = window.slice(contextStart(window, window.length, historySize));
     this.consumed += text.length;
   }
 
@@ -165,9 +184,9 @@ class StreamingLiteralMatcher {
         this.emit(match, true);
         continue;
       }
-      const suffix = text.slice(0, match.remaining);
+      const suffix = text.slice(0, contextEnd(text, 0, match.remaining));
       match.suffix += suffix;
-      match.remaining -= suffix.length;
+      match.remaining -= Array.from(suffix).length;
       if (match.remaining === 0 && text.length > suffix.length) this.emit(match, true);
       else remaining.push(match);
     }
@@ -249,7 +268,8 @@ async function runDoc(filePath: string, args: string[]): Promise<CommandResult> 
   const rows = new BoundedRows();
   rows.push(row('document', document.kind, ...attributeCells(document.rootAttributes)));
   for (const metadata of document.metadata) {
-    rows.push(row(metadata.tag, ...attributeCells(metadata.attributes)));
+    rows.push(row(metadata.tag, ...attributeCells(metadata.attributes),
+      ...(metadata.text === undefined ? [] : [`text=${escapeCell(metadata.text)}`])));
   }
   const gapLimit = Math.min(document.gaps.length, 200);
   for (const gap of document.gaps.slice(0, gapLimit)) rows.push(gapRow(gap));

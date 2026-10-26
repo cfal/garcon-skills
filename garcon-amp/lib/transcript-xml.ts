@@ -7,6 +7,8 @@ const MAX_STRUCTURAL_TAG_CODE_UNITS = 1024 * 1024;
 const ATTRIBUTE = / ([a-z][a-z0-9-]*)="([^"]*)"/gy;
 const NAME = /^[a-z][a-z0-9-]*$/;
 const KNOWN_TRANSCRIPT_ENTRY_TAGS = new Set([
+  'command-output',
+  'command-result',
   'user',
   'assistant',
   'reasoning',
@@ -19,6 +21,8 @@ const KNOWN_TRANSCRIPT_ENTRY_TAGS = new Set([
   'compaction',
   'error',
   'run-ended',
+  'preambles-applied',
+  'preambles-updated',
 ]);
 const KNOWN_HANDOFF_ENTRY_TAGS = new Set([
   'user',
@@ -27,9 +31,11 @@ const KNOWN_HANDOFF_ENTRY_TAGS = new Set([
   'tool-call',
   'handoff',
   'notice',
+  'command-output',
+  'command-result',
 ]);
 const KNOWN_TRANSCRIPT_METADATA_TAGS = new Set(['chat', 'omitted']);
-const KNOWN_HANDOFF_METADATA_TAGS = new Set(['chat', 'fixed-fold-excluded']);
+const KNOWN_HANDOFF_METADATA_TAGS = new Set(['chat', 'fixed-fold-excluded', 'publication-gap']);
 
 export type GarconXmlDocumentKind = 'transcript-export' | 'handoff-artifact';
 export type GarconXmlAreaKind = 'text' | 'field' | 'attribute';
@@ -54,6 +60,7 @@ export interface GarconXmlGap {
 export interface GarconXmlMetadata {
   readonly tag: string;
   readonly attributes: ReadonlyMap<string, string>;
+  readonly text?: string;
 }
 
 export interface GarconXmlDocument {
@@ -211,7 +218,10 @@ class StreamCursor {
         return;
       }
       if (this.ended) throw new GarconXmlDocumentError(`unterminated ${close.slice(0, -1)}`);
-      const emitLength = this.buffer.length - retained;
+      let emitLength = this.buffer.length - retained;
+      // Consumers page by code point, so never split a surrogate pair across callbacks.
+      const last = this.buffer.charCodeAt(emitLength - 1);
+      if (last >= 0xd800 && last <= 0xdbff) emitLength -= 1;
       if (emitLength > 0) {
         const text = this.buffer.slice(0, emitLength);
         rejectRawMarkup(text);
@@ -304,7 +314,11 @@ export async function scanCanonicalGarconXml(
     if (!line.startsWith('  <') || !line.endsWith('>')) {
       throw new GarconXmlDocumentError('invalid document metadata');
     }
-    const parsed = parseTag(line.slice(3, -1));
+    const publicationGap = root.name === 'handoff-artifact'
+      && line.startsWith('  <publication-gap>') && line.endsWith('</publication-gap>');
+    const parsed = publicationGap
+      ? parseTag('publication-gap/')
+      : parseTag(line.slice(3, -1));
     if (parsed.closing || !parsed.selfClosing) {
       throw new GarconXmlDocumentError(`unsupported metadata element: ${parsed.name}`);
     }
@@ -315,7 +329,16 @@ export async function scanCanonicalGarconXml(
       throw new GarconXmlDocumentError(`duplicate metadata element: ${parsed.name}`);
     }
     if (!recognizedMetadataTags.has(parsed.name)) unknownMetadataTags.add(parsed.name);
-    const item: GarconXmlMetadata = { tag: parsed.name, attributes: parsed.attributes };
+    let text: string | undefined;
+    if (publicationGap) {
+      const raw = line.slice('  <publication-gap>'.length, -'</publication-gap>'.length);
+      rejectRawMarkup(raw);
+      text = decodeXmlValue(raw);
+    }
+    const item: GarconXmlMetadata = {
+      tag: parsed.name, attributes: parsed.attributes,
+      ...(text === undefined ? {} : { text }),
+    };
     metadata.push(item);
     visitor.onMetadata?.(item);
   }
@@ -417,6 +440,16 @@ async function scanEntryBody(
       return;
     }
     const child = parseTag(await cursor.readIndentedTag(6));
+    if (
+      !child.closing && child.selfClosing && child.name === 'preamble'
+      && (entry.tag === 'preambles-applied' || entry.tag === 'preambles-updated')
+    ) {
+      await cursor.expect('\n', 'a newline after preamble metadata');
+      for (const [name, value] of child.attributes) {
+        emitWholeArea(visitor, entry, { kind: 'attribute', name: `preamble.${name}` }, value);
+      }
+      continue;
+    }
     if (child.closing || child.selfClosing) {
       throw new GarconXmlDocumentError(`invalid child in entry #${entry.ordinal}`);
     }
