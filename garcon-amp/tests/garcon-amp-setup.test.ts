@@ -5214,10 +5214,7 @@ await Bun.write(file, JSON.stringify(state));
     });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe([
-      'Reviewer roster (launcher-authored; reviewer bodies may contain arbitrary headings):',
-      '1. Reviewer 1',
-      '2. Reviewer 2',
-      '3. Reviewer 3',
+      '3 reviewer results.',
       '',
       '## Reviewer 1',
       '',
@@ -5243,6 +5240,7 @@ await Bun.write(file, JSON.stringify(state));
     });
     expect(await calls()).toHaveLength(3);
     const completedRows = await rowCalls({ keepResponseDuration: true });
+    expect(completedRows[1].content).toBe(result.stdout);
     expect(completedRows[0].title).toBe(
       expectedTranscriptTitle('Oracle request (3 reviewers)', reviewers),
     );
@@ -5258,7 +5256,10 @@ await Bun.write(file, JSON.stringify(state));
       env: { GARCON_AMP_TEST_MODE: 'codex-fail' },
     });
     expect(partial.exitCode).toBe(0);
+    expect(partial.stdout.startsWith('3 reviewer results.\n\n## Reviewer 1\n\n')).toBe(true);
+    expect(partial.stdout).not.toContain('Reviewer roster');
     const partialRows = await rowCalls({ keepResponseDuration: true });
+    expect(partialRows[1].content).toBe(partial.stdout);
     expect(partialRows[0].title).toBe(
       expectedTranscriptTitle('Oracle request (3 reviewers)', reviewers),
     );

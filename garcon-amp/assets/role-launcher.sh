@@ -2167,17 +2167,7 @@ run_oracle_group() {
   terminate_native_children || return 1
   update_run_state 'childPids=' || return
 
-  : >"$RESPONSE_FILE"
-  if [[ "$mode" == detached ]]; then
-    printf '%s reviewer results.\n\n' "$reviewer_count" >>"$RESPONSE_FILE"
-  else
-    printf 'Reviewer roster (launcher-authored; reviewer bodies may contain arbitrary headings):\n' \
-      >>"$RESPONSE_FILE"
-    for index in "${!reviewer_specs[@]}"; do
-      printf '%s. Reviewer %s\n' "$((index + 1))" "$((index + 1))" >>"$RESPONSE_FILE"
-    done
-    printf '\n' >>"$RESPONSE_FILE"
-  fi
+  printf '%s reviewer results.\n\n' "$reviewer_count" >"$RESPONSE_FILE"
 
   for index in "${!reviewer_specs[@]}"; do
     status=${child_statuses[index]}

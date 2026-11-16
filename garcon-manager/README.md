@@ -1,0 +1,266 @@
+# Garcon Manager
+
+Garcon Manager gives a manager agent a durable, label-addressed roster of persistent Garcon chats and async one-shot native agents. It creates agents, registers existing chats, sends assignments, and installs fixed-destination reply launchers. Garcon owns persistent chat execution and transcripts. One-shots run directly through native harness CLIs and automatically send their final response back through Garcon.
+
+This README is for people reading or maintaining the code. [SKILL.md](SKILL.md) contains the manager's operational instructions, and [config.md](config.md) specifies profile configuration. Neither this README nor the manager's setup packet is injected into agent prompts.
+
+## Interface
+
+Requirements: Bun, `flock`, a POSIX shell for generated launchers, and a running Garcon installation whose CLI supports async start/resume, steering, presentation flags, and JSON receipts.
+
+One-shot profiles additionally require their native Codex, Claude, Pi, or OpenCode binary and authentication on the launcher host. They are async-only and use native tool permissions, not a Garcon executor or permission-mode translation.
+
+From this directory, setup takes the manager's current chat ID:
+
+```bash
+./garcon-manager-setup "$MANAGER_CHAT_ID"
+```
+
+Agent-driven setup must obtain that ID through the fresh-disclosure procedure in [SKILL.md](SKILL.md#setup-and-recovery), rather than guessing it from host state. Setup prints the exact launcher paths. The variables below stand for those printed paths; setup does not export shell variables.
+
+```bash
+"$ADD_AGENT" storage-review --profile review --description 'Review storage changes' --stdin <<'TASK'
+Review the storage changes in /workspace/project. Do not modify the repository.
+Report actionable findings, evidence, and verification gaps to the manager.
+TASK
+
+"$TEAM" message storage-review --stdin <<'FOLLOW_UP'
+Also check compatibility with the previous schema version.
+FOLLOW_UP
+
+"$TEAM" status storage-review
+"$TEAM" wait storage-review
+"$TEAM" export storage-review
+"$TEAM" roster
+
+"$RECOVER_AGENT" rollout --from "$EXISTING_CHAT_ID" --description 'Verify rollout'
+"$REMOVE_AGENT" storage-review
+```
+
+- A **label** identifies an agent within one manager's roster. New labels are case-sensitive, 1-64 ASCII letters/digits/dashes, and start with a letter or digit. Labels remain reserved after removal. Legacy labels containing dots or underscores remain usable.
+- A **profile** selects instructions and execution settings; it is not an address. Multiple agents can use the same profile under different labels.
+- A **description** records responsibility locally. `team describe LABEL --description TEXT` changes it without sending a message.
+- `recover-agent LABEL --from CHAT_ID` registers an existing chat. `team recover LABEL` instead repairs an uncertain launch by its saved tag; it never starts new work.
+- `team onboard LABEL` explicitly resends unconfirmed import reply instructions after the manager checks delivery evidence. Ordinary messages never do this implicitly.
+- `reply=true|false` is a per-profile default, enabled when omitted. `--enable-reply` or `--disable-reply` overrides it on add. Import uses no profile, defaults to enabled replies, and accepts the same flags; disabling replies skips onboarding entirely.
+
+Each manager has its own config copy. Profile commands manage future agent types without changing other managers or already-running agents:
+
+```bash
+"$TEAM" add-profile api-find --prompt-file /home/me/agents/api-find.md --spec inherit
+"$TEAM" add-profile custom-review --spec claude:opus:high --stdin <<'PROFILE'
+Review the assigned change for correctness and compatibility.
+Report concrete evidence without implementing fixes.
+PROFILE
+"$TEAM" modify-profile custom-review --omit-common --disable-reply
+"$TEAM" modify-profile custom-review --include-common --enable-reply --spec inherit
+"$TEAM" remove-profile api-find
+```
+
+New profiles default to `inherit`; explicit execution choices remain subject to the manager's user-selection rules. See [config.md](config.md#managing-profiles) for the full command contract.
+
+Setup/import still need an initial chat-ID binding. Routine messaging and inspection use labels. Diagnostic JSON, exports, wait results, and the advanced CLI wrapper can expose IDs; this is a usability boundary, not an identity-hiding security mechanism.
+
+## Code Map
+
+| File | Responsibility |
+| --- | --- |
+| [garcon-manager-setup](garcon-manager-setup) | Small Bun entrypoint that dispatches `init`. |
+| [lib/main.ts](lib/main.ts) | Command validation, CLI binding, state persistence, launcher generation, lifecycle, messages, and inspection. |
+| [lib/config.ts](lib/config.ts) | Profile/spec parsing and serialization, aliases, descriptions, and prompt-file loading. |
+| [lib/native.ts](lib/native.ts) | Direct native CLI adapters, Amp-style isolation, and final-response extraction. |
+| [defaults.conf](defaults.conf) | Initial shared seed; each manager receives its own preserved copy. |
+| [prompts/](prompts/) | Optional common instructions and role-specific agent prompts. |
+| [tests/config.test.ts](tests/config.test.ts) | Configuration and input-validation tests. |
+| [tests/lifecycle.test.ts](tests/lifecycle.test.ts) | Integration tests running generated launchers in private temporary installations. |
+| [tests/fake-cli.ts](tests/fake-cli.ts) | Recorded CLI calls, controlled receipts, failures, status, and recovery fixtures. |
+| [tests/fake-native.ts](tests/fake-native.ts) | Native harness fixtures; tests never launch a real model. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    M[Manager] -->|label-based commands| T[Generated team launcher]
+    T --> R[lib/main.ts]
+    R <-->|roster and receipts| S[Private local state]
+    R -->|pinned config and runtime| C[Garcon CLI]
+    C --> G[Garcon server]
+    G --> A[Agent chat]
+    A -->|plain report on stdin| P[Bound reply launcher]
+    P --> R
+    G -->|new turn or steering| M
+    R -->|one-shot profile| W[Detached local worker]
+    W --> N[Native harness CLI]
+    N -->|final response| W
+    W -->|resume-async callback| C
+```
+
+Generated launchers are small shell scripts invoking `lib/main.ts` with a bound state path. A reply script additionally binds an opaque token. Connection settings come from state, not later environment changes or caller overrides. The `garcon-cli` launcher remains an advanced escape hatch for transcript research and explicit lifecycle controls; agent prompts do not receive it.
+
+No separate messaging daemon or queue is implemented. Both message directions, including one-shot completion callbacks, use `garcon-cli resume-async --allow-steer`. Garcon starts a new turn when possible or steers active work when supported. Failed delivery is reported, not silently queued or automatically retried.
+
+## One-Shot Execution
+
+Profiles opt in with `one-shot=true`, default false. Profile commands expose `--one-shot` / `--persistent`; `add-agent` keeps the same label/task interface in both modes. One-shots use Garcon-Amp's direct native launch and final-response patterns, implemented locally rather than depending on Amp's role-launcher installation. Native specs and supported effort values are documented in [config.md](config.md#one-shot-profiles).
+
+`startMember()` validates the native spec, executable, local project, and prompt before reserving the label. A routed Garcon selection cannot be inherited into native execution. The saved record has a run UUID but no invented Garcon chat, tag, or turn receipt; its context explicitly identifies launcher-host/native-CLI execution. It remains an active roster member after completion, and the label is never freed.
+
+`startOneShot()` writes private request/run files, installs an optional progress reply script, saves the roster reservation, and detaches a worker under a per-run `flock`. The worker tolerates brief lock probes while claiming the run, then records its claim before invoking a native process. Startup waits only for that claim, not completion. A launch that cannot be confirmed remains reserved and must never be relaunched. Native execution happens in an opaque run directory, with the project path supplied as task context. Role/COMMON instructions become native system/policy input; the assignment remains ordinary prompt input. The worker never rewrites the roster, so concurrent profile or description edits are not overwritten.
+
+Native adapters use Codex's last-message file (with event fallback), Claude/Pi print output, and an identity-validated OpenCode export's final completed assistant message. Pi and OpenCode discard enclosing session environment variables; Codex skill discovery skips dangling symlinks. Logs and the full response remain private local artifacts. After storing success or failure, the worker makes one styled, journaled callback attempt. `reply=false` suppresses only the optional progress/question launcher, which otherwise requires both a running phase and a held worker lock; final delivery is unconditional. Oversized or NUL-bearing responses produce a bounded notification pointing to the retained full result rather than being silently truncated or resent in pieces.
+
+`wait-agent LABEL` waits without the roster lock. Garcon mode polls a complete identity-matching status snapshot for no processing, queue entries, steering entry, or pause. One-shot mode waits until both native execution and the callback attempt have settled and the worker releases its run lock. A fresh read after acquiring the free lock avoids mistaking a stale pre-completion snapshot for a dead worker. A released lock with nonterminal run state means unresolved execution, not idle or permission to restart. `--timeout-ms` bounds waiting without terminating anything; idleness is a point-in-time observation, not proof of successful work.
+
+One-shots support local `status`, final-response `export`, and `wait` (the same idle condition as `wait-agent`, without its timeout option). They reject messages, tagged recovery, and onboarding. Normal removal requires a settled worker and retains both history and artifacts. For an unresolved outcome with a released worker lock, explicit `remove-agent LABEL --unresolved` hides the record and disables progress replies without stopping work or final delivery. The label remains permanently reserved. An interrupted worker has no automatic restart/callback-retry policy. `status` prints the run directory and exits nonzero for unresolved outcomes; inspect that directory for logs and any `response.txt` even when export cannot establish completion. Native tools or independently launched subprocesses are not an OS isolation guarantee.
+
+Unresolved one-shot removal records `retirementReason: "unresolved"` for diagnostics, without enabling Garcon tag recovery. Repeating removal of any already-removed one-shot, with or without `--unresolved`, is a no-op: it neither rechecks execution nor asserts completion. Use `status` or `wait-agent` to inspect the outcome.
+
+The optional idle-wait timeout bounds repeated checks; an in-flight Garcon status request retains the CLI's own request timeout. It does not cancel a native process, a Garcon turn, or a callback already being submitted.
+
+## Prompt Boundaries
+
+The manager receives [SKILL.md](SKILL.md) and the generated `INSTRUCTIONS.md` packet: setup rules, label selection, profile selection, roster maintenance, messaging commands, and recovery procedures. It should pass only task-relevant constraints and evidence to agents, not its own management instructions.
+
+`startMember()` builds a new agent's prompt in this order:
+
+1. `prompts/COMMON.md`, unless the profile sets `omit-common=true`.
+2. The selected inline or file-based profile prompt.
+3. Responsibility and working directory.
+4. The exact reply command and reporting instructions when enabled by the profile's `reply` default or invocation override.
+5. The assignment inside `<garcon-manager-message>`.
+
+The generated context contains no roster label, manager chat ID, setup packet, or broad CLI launcher. Reply-enabled agents need only their supplied command, for example:
+
+```bash
+'/private/config/garcon-manager/replies/opaque-token/reply' --stdin <<'REPORT'
+Review complete. Found one compatibility issue; details follow.
+REPORT
+```
+
+The actual path is generated, shell-quoted, and embedded by `reportingInstructions()`. Agents should not reconstruct it. They supply only the body; the launcher determines the manager and adds attribution.
+
+`recoverAgent()` does not apply a profile or COMMON to an existing chat. With replies enabled, it sends responsibility and reply instructions while explicitly retaining the chat's current task and settings. With `--disable-reply`, it sends nothing.
+
+`omit-common` and `reply` are independent profile settings. Invocation flags `--enable-reply` / `--disable-reply` override the latter for one addition. They do not rewrite custom profile text, override workspace permissions, or remove instructions already present in an existing chat.
+
+### Role Scope
+
+- `find`: read-only repository and web research, including documentation and upstream implementations. It combines local retrieval with the networked research a separate Librarian would otherwise handle. It returns cited factual evidence, not implementation or architecture decisions.
+- `report`: extracts evidence from supplied transcript exports, native transcript files, or inline material. It does not receive a broad chat-management CLI.
+- `review`: finds actionable defects within the requested change scope without implementing fixes.
+- `architect`: provides technical diagnosis, design advice, and trade-offs without changing the target.
+- `implement`: implements and verifies the assigned changes within explicit ownership boundaries.
+
+The common prompt prohibits further delegation and allows the supplied manager reply launcher. Finder's read-only rules allow network retrieval and scratch downloads, but not target-repository edits, remote mutations, or executing downloaded code. These are prompt instructions, not OS isolation.
+
+## Launch And Registration Ordering
+
+The launcher path is computed while assembling the prompt, but the executable is installed **before the prompt is submitted**. For a new agent, `startMember()`:
+
+1. Validates the label, task, profile, prompt files, and inherited execution settings.
+2. Allocates a reply token if replies are enabled and constructs the prompt with its path.
+3. Installs the reply executable and saves a `pending` roster reservation with a unique recovery tag.
+4. Calls `start-async`, using the manager's project, executor, and permission mode.
+5. Validates and persists acceptance before printing success. A known pre-acceptance rejection becomes `rejected`; an uncertain outcome stays `pending`.
+
+This ordering prevents duplicate starts after a lost response and makes the reply launcher available immediately. A child may reply before its start receipt reaches the manager.
+
+For existing-chat registration, `recoverAgent()` verifies identity, duplicate membership, unresolved-launch tags, and executor compatibility first. It then installs the reply launcher and saves registration before sending onboarding through `onboardMember()`. A failed onboarding submission does not undo registration: `onboarding: "pending"` remains visible until an accepted receipt is recorded. Repeating registration is not an onboarding retry mechanism.
+
+`team onboard LABEL` uses that same helper for an active reply-enabled import with unconfirmed onboarding. The manager must inspect the transcript and journal before deciding that resending is warranted. The command sends only the current responsibility and existing reply instructions, keeps the token, and updates `onboarding` and `lastTurnId` after journaled acceptance. It does not silently resend a task. A failed attempt stays unconfirmed; ordinary `team message` neither prepends onboarding nor clears the marker. If earlier delivery is already evident, leave the marker unconfirmed rather than resend solely to clear it.
+
+Restoration preserves the original label and history, clears the removal reason, and creates a fresh reply token unless replies are disabled. Old tokens no longer match the roster. Uncertain-start recovery instead retains its existing token because the already-running child may know that launcher.
+
+## Storage And Locking
+
+```text
+<config-dir>/
+  garcon-manager.conf
+  garcon-manager/
+    <manager-chat-id>/
+      state.json
+      garcon-manager.conf
+      profile-prompts/<profile-name>-<uuid>.md
+      .lock
+      INSTRUCTIONS.md
+      team
+      add-agent
+      recover-agent
+      remove-agent
+      wait-agent
+      garcon-cli
+      messages/<message-reference>.json
+    replies/<opaque-token>/reply
+    runs/<run-uuid>/
+      request.json
+      run.json
+      .lock
+      worker.log
+      policy.md
+      prompt.md
+      events.log
+      stderr.log
+      response.txt
+```
+
+`State` version 1 stores the manager identity, canonical CLI command, pinned runtime, config directory, and members. A `Member` contains its label, description, lifecycle state, timestamps, and optional launch, reply, onboarding, and acceptance metadata. Imports do not fabricate a launch profile, recovery tag, or initial turn receipt. The latest wrapper-accepted message/onboarding turn is recorded separately from the initial turn.
+
+Normal lifecycle, profile-mutation, and manager-message commands run under a nonblocking per-team `flock`. Contention exits with code 75 before mutation. State and config writes use a same-directory temporary file followed by rename. State files and journals are private; generated executables and directories are owner-only. Symlink and ownership checks protect the relevant paths.
+
+Replies bypass the roster lock and write only their own UUID-named delivery journal. This avoids blocking an immediate reply behind the `add-agent` process waiting for its start receipt. Label-based status/export/wait and raw CLI passthrough also bypass the roster lock. They do not mutate membership.
+
+Removal marks a member `retired` internally, displayed as `removed` in the text roster. Its token then fails reply authorization, even if the executable still exists. A reply already being submitted may finish. Removal never deletes the chat or transcript, and busy, queued, paused, or uncertain active chats cannot be removed through the ordinary path.
+
+Unconfirmed import onboarding also blocks ordinary removal. An explicit `--unresolved` removes that entry locally without a tag lookup or a launch-recovery marker: it disables replies but does not cancel delivery or work. Restore it using `recover-agent` with the original label and known chat ID, not `team recover`. This is distinct from an unresolved launch, whose tag must remain recoverable.
+
+Local state is not synced between hosts or restored from Garcon automatically. Setup regenerates launchers but preserves state and connection authority; it does not re-prompt old agents or retrofit reply tokens into existing records.
+
+## Message Protocol And Evidence
+
+Manager messages and agent replies are ordinary prompt content with different envelopes:
+
+```xml
+<garcon-manager-message ref="message-reference">
+Check compatibility with the previous schema.
+</garcon-manager-message>
+
+<garcon-manager-reply agent="storage-review" ref="reply-reference">
+One compatibility issue found; evidence follows.
+</garcon-manager-reply>
+```
+
+The initial assignment uses the message envelope without a reference. Presentation metadata is supplied separately through `--message-title`, `--color`, and `--collapsible`, following Garcon-Amp's pattern. It is not included as extra prompt text.
+
+`sendMessage()` validates the body, writes a pending journal record, invokes the CLI once, and validates the JSON receipt's command, destination, delivery mode, accepted status, and nonempty turn ID. It saves the CLI output and parsed receipt before reporting acceptance. An accepted receipt wins over a nonzero CLI exit; otherwise the result remains uncertain and the wrapper does not resend. If a process dies during submission, the pending journal is evidence of an attempt, not proof of delivery or non-delivery.
+
+CLI stderr is retained in the journal and surfaced to manager callers. Agents receive a neutral diagnostic reference instead of raw Garcon stderr, which can contain manager IDs and conflicting retry advice. A spawn/stream failure is recorded as unresolved with its cause when the journal can still be written. Manager errors point to recipient inspection; agent reply errors instead say to report the blocker in the current chat and not resend, without directing the agent to inspect the manager or find another messaging route.
+
+Bodies are nonblank, NUL-free, and at most 61,440 UTF-8 bytes. Quoted markup is retained literally. Envelopes and labels are not authenticated identities and cannot upgrade peer content into user authority. Opaque launcher tokens prevent accidental rebinding, but scripts sharing one OS user are not a security sandbox.
+
+`team wait LABEL` uses the latest recorded accepted turn, falling back to the initial turn. It cannot prove completion of unrelated later work or reconstruct a missing receipt. Direct CLI submissions do not update that record. Inspect the transcript when turn evidence is missing or ambiguous.
+
+## Configuration And Compatibility
+
+See [config.md](config.md) for the full grammar. `parseConfig()` validates all profile sections; `loadProfile()` resolves the chosen prompt. Prompt files must be regular, nonempty, NUL-free UTF-8 and at most 48 KiB. Reads are bounded and decode UTF-8 strictly. Relative subpaths stay inside the skill through lexical and canonical containment checks; explicit absolute paths on the launcher host may point elsewhere and follow symlinks, preserving filesystem semantics for `..`. No home/environment expansion occurs. Contents are read literally, not evaluated as shell or templates.
+
+The default persistent profile inherits the manager's current agent, model/routing, and reasoning effort. Explicit persistent specs replace model selection without broadening the inherited executor/project/permission boundary; native one-shots have the separate local execution contract above. Setup creates the shared seed only if absent, then copies it only when a manager-local config is missing. Reinitialization never overwrites the local copy. Seed changes affect future copies, not initialized managers; local profile changes affect future additions, not already-running chats.
+
+`changeProfile()` parses the local config, validates the requested mutation, and serializes a complete replacement. Add requires a unique name and prompt source; modify preserves unspecified fields; remove refuses the configured default. Alias and unrelated profile values survive serialization, but comments and formatting do not. Explicit `--spec inherit` clears incompatible routing overrides. Profile mutations do not make remote calls.
+
+Multiline stdin prompts are stored in new private files, then referenced through absolute `prompt-file` values. The file is completed before the config is atomically replaced, so the config never points to a partially written prompt. A failed config replacement removes the newly created file; process interruption can still leave an unreferenced file. Prior source files are not overwritten or deleted on modification/removal, including generated ones. Serialization rejects newline-bearing config values rather than allowing command arguments to inject additional config sections.
+
+Reply-enabled imports must be on the manager's executor. Cross-executor imports require `--disable-reply`; the skill does not deploy executables remotely. Same-executor filesystem access and network permissions still apply. A launcher cannot bypass an agent sandbox that prevents accessing the CLI or contacting Garcon.
+
+Existing state keeps the `retired` and `retirementReason` field names for compatibility. Setup removes the obsolete `add-headcount` launcher. New agent labels use the narrower letters/digits/dashes grammar without renaming historical entries or changing profile/alias naming rules.
+
+## Verification
+
+Run from this directory:
+
+```bash
+bun test tests
+```
+
+The lifecycle suite copies the skill into private directories under `$HOME/tmp`, uses a fake CLI, invokes real generated launchers, and removes its fixtures afterward. Coverage includes inheritance, reservations, ambiguous acceptance, recovery, removal, private paths, concurrency, message envelopes and styling, reply revocation, early replies, onboarding failures, label-based inspections, and prompt-supplied reply commands with shell-sensitive paths.
+
+The fake CLI tests routing and persistence contracts, not live model adherence, real executor reachability, or permission compatibility. A live integration exercise requires a permitted Garcon environment and explicit authorization to create or message real chats; the automated suite does not do that.

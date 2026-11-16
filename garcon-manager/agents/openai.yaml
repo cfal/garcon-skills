@@ -1,0 +1,4 @@
+interface:
+  display_name: "Garcon Manager"
+  short_description: "Lead persistent Garcon teams with a durable roster"
+  default_prompt: "Use $garcon-manager to organize a persistent team and coordinate the work."

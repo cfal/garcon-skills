@@ -1,0 +1,2010 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import path from 'node:path';
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { parseConfig } from '../lib/config.ts';
+
+const sourceSkill = path.resolve(import.meta.dir, '..');
+let setup: string;
+let skill: string;
+const leadId = '1794685278640000';
+let root: string;
+let configDir: string;
+let teamDir: string;
+let settings: any;
+let env: Record<string, string | undefined>;
+
+async function execute(args: string[], input?: string) {
+  const child = Bun.spawn(args, { env, cwd: root, stdin: input === undefined ? 'ignore' : new Blob([input]), stdout: 'pipe', stderr: 'pipe' });
+  const out = new Response(child.stdout).text();
+  const err = new Response(child.stderr).text();
+  return { code: await child.exited, out: await out, err: await err };
+}
+
+async function mock() { await writeFile(path.join(root, 'mock.json'), JSON.stringify(settings)); }
+async function init(id = leadId, extra: string[] = []) {
+  return execute([process.execPath, setup, id, '--config-dir', configDir, ...extra]);
+}
+async function team(...args: string[]) { return execute([path.join(teamDir, 'team'), ...args]); }
+async function add(label = 'builder', args: string[] = [], input = 'Implement only the assigned module.') {
+  return execute([path.join(teamDir, 'add-agent'), label, '--description', 'Own module and tests', '--stdin', ...args], input);
+}
+async function register(id = '1794685278640003', description = 'Own existing work', label = 'existing', args = ['--disable-reply']) {
+  return execute([path.join(teamDir, 'recover-agent'), label, '--from', id, '--description', description, ...args]);
+}
+async function state() { return JSON.parse(await readFile(path.join(teamDir, 'state.json'), 'utf8')); }
+async function managerConfig() { return parseConfig(await readFile(path.join(teamDir, 'garcon-manager.conf'), 'utf8')); }
+async function calls() {
+  return (await readFile(path.join(root, 'calls.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+}
+
+async function message(label = 'builder', body = 'Check compatibility.') {
+  return execute([path.join(teamDir, 'team'), 'message', label, '--stdin'], body);
+}
+
+async function replyFile(label = 'builder') {
+  const member = (await state()).members.find((m: any) => m.label === label);
+  return path.join(configDir, 'garcon-manager', 'replies', member.replyToken, 'reply');
+}
+
+async function deliveries() {
+  const dir = path.join(teamDir, 'messages');
+  const records = [];
+  for (const file of await readdir(dir)) records.push(JSON.parse(await readFile(path.join(dir, file), 'utf8')));
+  return records;
+}
+
+beforeEach(async () => {
+  const temporary = path.join(process.env.HOME!, 'tmp');
+  await mkdir(temporary, { recursive: true });
+  root = await mkdtemp(path.join(temporary, "manager test's-"));
+  skill = path.join(root, 'skill');
+  await cp(sourceSkill, skill, { recursive: true });
+  setup = path.join(skill, 'garcon-manager-setup');
+  configDir = path.join(root, 'config');
+  teamDir = path.join(configDir, 'garcon-manager', leadId);
+  await mkdir(path.join(root, 'repo', 'cli'), { recursive: true });
+  await copyFile(path.join(import.meta.dir, 'fake-cli.ts'), path.join(root, 'repo', 'cli', 'main.ts'));
+  settings = { parent: { id: leadId, agentId: 'codex', model: 'parent-model', apiProviderId: 'provider-id',
+    modelEndpointId: 'endpoint-id', modelProtocol: 'openai-compatible', thinkingMode: 'xhigh', permissionMode: 'acceptEdits',
+    projectPath: '/workspace/project', executorId: 'executor-1' } };
+  env = { ...process.env, MANAGER_TEST_ROOT: root, GARCON_RUNTIME: 'executor' };
+  await mock();
+  const result = await init(leadId, ['--garcon-path', path.join(root, 'repo')]);
+  expect(result.code).toBe(0);
+});
+
+afterEach(async () => {
+  // A failed assertion must not leave a detached fixture worker behind.
+  await writeFile(path.join(root, 'release-native'), '');
+  const saved = await state().catch(() => ({ members: [] }));
+  for (const member of saved.members.filter((m: any) => m.oneShot)) {
+    const file = path.join(path.dirname(teamDir), 'runs', member.oneShot, 'run.json');
+    let run: any;
+    for (let attempt = 0; attempt < 300; attempt++) {
+      run = JSON.parse(await readFile(file, 'utf8'));
+      if (run.callback !== 'pending') break;
+      await Bun.sleep(10);
+    }
+    if (run.callback === 'pending' && run.pid) {
+      try { process.kill(-run.pid, 'SIGKILL'); } catch {}
+    }
+  }
+  await rm(root, { recursive: true, force: true });
+});
+
+describe('chat-scoped lifecycle', () => {
+  test('setup prints a complete packet, preserves private state, and regenerates launchers', async () => {
+    const result = await init();
+    expect(result.out).toContain('GARCON-MANAGER INSTRUCTIONS BEGIN');
+    expect(result.out).toContain('GARCON-MANAGER INSTRUCTIONS END');
+    expect((await stat(teamDir)).mode & 0o777).toBe(0o700);
+    expect((await stat(path.join(teamDir, 'state.json'))).mode & 0o777).toBe(0o600);
+    expect((await stat(path.join(teamDir, 'team'))).mode & 0o777).toBe(0o700);
+    for (const launcher of ['add-agent', 'recover-agent', 'remove-agent']) {
+      expect((await stat(path.join(teamDir, launcher))).mode & 0o777).toBe(0o700);
+      expect(result.out).toContain(`${launcher}: ${path.join(teamDir, launcher)}`);
+    }
+    expect((await team('roster')).out).toContain('Roster empty');
+    expect((await calls()).some(c => c.command === 'start-async')).toBe(false);
+    expect((await init(leadId, ['--runtime', 'controller'])).code).not.toBe(0);
+  });
+
+  test('setup removes the obsolete launcher without changing roster state', async () => {
+    await add();
+    const saved = await state();
+    const legacy = path.join(teamDir, 'add-headcount');
+    await writeFile(legacy, 'obsolete launcher');
+    expect((await init()).code).toBe(0);
+    expect(await stat(legacy).then(() => true, () => false)).toBe(false);
+    expect(await state()).toEqual(saved);
+  });
+
+  test('registering a busy existing chat only adds a local roster record', async () => {
+    settings.busy = true;
+    settings.memberChat = { model: null, projectPath: '/different/project', executorId: 'another-executor' };
+    await mock();
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), 'invalid config');
+    await rm(path.join(skill, 'prompts', 'COMMON.md'));
+    const before = (await calls()).length;
+    const result = await register();
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('No prompt sent');
+    const member = (await state()).members[0];
+    expect(member).toMatchObject({ label: 'existing', chatId: '1794685278640003',
+      description: 'Own existing work', status: 'active' });
+    for (const key of ['profile', 'spec', 'context', 'tag', 'initialTurnId', 'acceptance']) {
+      expect(member[key]).toBeUndefined();
+    }
+    const requests = (await calls()).slice(before);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].args).toEqual(['--config-dir', configDir, '--runtime', 'executor',
+      'status', member.chatId, '--messages', '0', '--json']);
+    expect((await team('roster')).out).toContain('\t(existing)\tOwn existing work');
+    expect((await init()).code).not.toBe(0);
+    expect((await team('describe', member.label, '--description', 'Own follow-up')).code).toBe(0);
+    expect((await team('remove-agent', member.label)).code).not.toBe(0);
+    settings.busy = false;
+    await mock();
+    expect((await execute([path.join(teamDir, 'remove-agent'), member.label])).code).toBe(0);
+    expect(JSON.parse((await team('roster', '--json')).out).members).toHaveLength(0);
+    expect((await team('roster', '--all')).out).toContain('\tremoved\t');
+    expect((await calls()).slice(before).every(call => call.command === 'status' || call.command === '--version')).toBe(true);
+  });
+
+  test('registration rejects duplicate chats and restores removed entries without losing history', async () => {
+    expect((await register()).code).toBe(0);
+    const original = (await state()).members[0];
+    const before = await calls();
+    expect((await register()).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+    expect((await team('remove-agent', original.label)).code).toBe(0);
+    expect((await register(original.chatId, '  Resume ownership  ', original.label)).code).toBe(0);
+    expect((await state()).members).toHaveLength(1);
+    expect((await state()).members[0]).toMatchObject({ ...original, description: 'Resume ownership', updatedAt: expect.any(String) });
+    await add('builder');
+    const launched = (await state()).members[1];
+    expect((await register(launched.chatId)).code).not.toBe(0);
+    settings.missing = true;
+    await mock();
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect((await state()).members[1].retirementReason).toBe('missing-chat');
+    settings.missing = false;
+    await mock();
+    expect((await register(launched.chatId, 'New assignment', 'builder')).code).toBe(0);
+    const restored = (await state()).members[1];
+    const { replyToken, ...launchHistory } = launched;
+    expect(restored).toMatchObject({ ...launchHistory, description: 'New assignment', updatedAt: expect.any(String) });
+    expect(restored.replyToken).toBeUndefined();
+    expect(restored.retirementReason).toBeUndefined();
+    expect((await state()).members).toHaveLength(2);
+  });
+
+  test('registration refuses invalid targets and descriptions before calling Garcon', async () => {
+    const before = await calls();
+    for (const id of ['not-a-chat', '123', leadId]) expect((await register(id)).code).not.toBe(0);
+    for (const description of ['', ' ', 'a\nb', 'a'.repeat(241)]) expect((await register(undefined, description)).code).not.toBe(0);
+    expect((await team('recover-agent', '1794685278640003')).code).not.toBe(0);
+    expect((await team('recover-agent', '1794685278640003', '--description', 'Work', '--profile', 'default')).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect(await calls()).toEqual(before);
+  });
+
+  test.each(['missing', 'offline', 'identity', 'tags'])('registration refuses %s status without reserving an entry', async failure => {
+    if (failure === 'missing') settings.missing = true;
+    if (failure === 'offline') settings.offline = true;
+    if (failure === 'identity') settings.memberChat = { id: leadId };
+    if (failure === 'tags') settings.memberChat = { tags: null };
+    await mock();
+    const before = await readFile(path.join(teamDir, 'state.json'), 'utf8');
+    expect((await register()).code).not.toBe(0);
+    expect(await readFile(path.join(teamDir, 'state.json'), 'utf8')).toBe(before);
+  });
+
+  test('registration cannot overwrite a label reservation or bypass uncertain-start recovery', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add('existing');
+    expect((await register()).code).not.toBe(0);
+    const childId = '1794685278640001';
+    expect((await register(childId, 'Work', 'another')).err).toContain('use team recover existing');
+    expect((await state()).members).toHaveLength(1);
+    expect((await team('recover', 'existing')).code).toBe(0);
+    expect((await state()).members[0].chatId).toBe(childId);
+  });
+
+  test('uncertain-start recovery refuses to duplicate an independently registered chat', async () => {
+    settings.mode = 'lost';
+    settings.memberChat = { tags: [] };
+    await mock();
+    await add();
+    expect((await register('1794685278640001')).code).toBe(0);
+    const before = await state();
+    expect((await team('recover', 'builder')).err).toContain('already recorded');
+    expect(await state()).toEqual(before);
+    expect(before.members[0].status).toBe('pending');
+  });
+
+  test('identical explicit setup selectors are idempotent and auto preserves the pinned role', async () => {
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo'), '--runtime', 'auto'])).code).toBe(0);
+    expect((await state()).runtime).toBe('executor');
+    const other = path.join(root, 'other');
+    await mkdir(path.join(other, 'cli'), { recursive: true });
+    await copyFile(path.join(root, 'repo', 'cli', 'main.ts'), path.join(other, 'cli', 'main.ts'));
+    expect((await init(leadId, ['--garcon-path', other])).code).not.toBe(0);
+  });
+
+  test('discovery skips non-file and dangling candidates before main.ts', async () => {
+    await mkdir(path.join(root, 'repo', 'cli', 'main'));
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    await rm(path.join(root, 'repo', 'cli', 'main'), { recursive: true });
+    await symlink('main', path.join(root, 'repo', 'cli', 'main'));
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    await symlink(path.join(root, 'repo'), path.join(root, 'repo-link'));
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo-link')])).code).toBe(0);
+    const saved = await state();
+    saved.cli[0] = '/no-longer-installed/bun';
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    expect((await state()).cli[0]).toBe(process.execPath);
+    await rm(path.join(root, 'repo', 'cli', 'main'), { recursive: true });
+    await symlink('absent', path.join(root, 'repo', 'cli', 'main'));
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+  });
+
+  test('new hires inherit current lead selection, exact routing, project and permissions', async () => {
+    settings.parent.model = 'changed-after-init';
+    settings.parent.thinkingMode = 'ultra';
+    await mock();
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    const args = start.args;
+    for (const pair of [
+      ['--parent', leadId], ['--agent', 'codex'], ['--model', 'changed-after-init'],
+      ['--provider', 'provider-id'], ['--endpoint', 'endpoint-id'], ['--reasoning-effort', 'ultra'],
+      ['--permissions', 'acceptEdits'], ['--cwd', '/workspace/project'], ['--executor', 'executor-1'],
+    ]) expect(args[args.indexOf(pair[0]) + 1]).toBe(pair[1]);
+    expect(args).toContain('--no-preamble');
+    expect(start.input).toContain('Own the assigned work.');
+    expect(start.input).toContain('Implement only the assigned module.');
+    expect(start.input).toContain(' --stdin with plain message text on stdin.');
+    expect(start.input).not.toContain(leadId);
+    expect(start.input).not.toContain('garcon-send-message');
+    expect(start.input.toLowerCase()).not.toContain('headcount');
+    expect(start.input).not.toContain('Team label:');
+    expect(start.input).not.toContain("copy of the manager's transcript");
+    expect((await state()).members[0]).toMatchObject({ status: 'active', chatId: '1794685278640001', initialTurnId: 'turn-accepted' });
+    expect((await state()).members[0].context).toEqual({ projectPath: '/workspace/project', executor: 'executor-1', permissions: 'acceptEdits' });
+    expect((await state()).members[0].acceptance.receipt.clientRequestId).toBe('request-1');
+  });
+
+  test('named profiles load skill-relative prompt files literally without rewriting defaults', async () => {
+    const configPath = path.join(teamDir, 'garcon-manager.conf');
+    const config = `[profile:default]\nspec=inherit\nprompt=Default prompt\n[spec-alias]\nreviewer=claude:review-model\n[profile:review]\nspec=reviewer:high\nprompt-file=./prompts/custom-review.md\n`;
+    await writeFile(configPath, config);
+    await writeFile(path.join(skill, 'prompts', 'custom-review.md'), 'Read-only review.\nLiteral $(touch do-not-run).');
+    expect((await add('reviewer', ['--profile', 'review'])).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.args[start.args.indexOf('--agent') + 1]).toBe('claude');
+    expect(start.args).not.toContain('--provider');
+    expect(start.args).not.toContain('--endpoint');
+    const common = (await readFile(path.join(skill, 'prompts', 'COMMON.md'), 'utf8')).trim();
+    expect(start.input).toStartWith(`${common}\n\nRead-only review.\nLiteral $(touch do-not-run).`);
+    expect(await readFile(configPath, 'utf8')).toBe(config);
+    expect((await team('profiles')).out).toContain('reviewer:high');
+  });
+
+  test.each(['find', 'report', 'review', 'architect', 'implement'])('bundled %s profile inherits specs and follows the common prompt', async profile => {
+    expect((await add(profile, ['--profile', profile])).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    const common = (await readFile(path.join(skill, 'prompts', 'COMMON.md'), 'utf8')).trim();
+    const role = (await readFile(path.join(skill, 'prompts', profile.toUpperCase() + '.md'), 'utf8')).trim();
+    expect(start.input).toStartWith(`${common}\n\n${role}\n\nResponsibility:`);
+    expect(start.input.toLowerCase()).not.toContain('headcount');
+    expect(start.input).not.toContain('Team label:');
+    expect(start.input).not.toContain('Garcon CLI launcher:');
+    expect(start.input).not.toContain(leadId);
+    expect((await state()).members[0].spec.model).toBe('parent-model');
+  });
+
+  test('inline profile prompts also follow the common prompt by default', async () => {
+    expect((await add()).code).toBe(0);
+    const common = (await readFile(path.join(skill, 'prompts', 'COMMON.md'), 'utf8')).trim();
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.input).toStartWith(common + '\n\nOwn the assigned work.');
+  });
+
+  test.each(['inline', 'file'])('omit-common skips the prefix for %s profiles but retains reporting and assignment', async kind => {
+    const prompt = 'Handle this specific assignment.';
+    await writeFile(path.join(skill, 'prompts', 'custom.md'), prompt);
+    const source = kind === 'inline' ? `prompt=${prompt}` : 'prompt-file=prompts/custom.md';
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      `[profile:default]\nspec=inherit\nprompt=Default prompt.\n[profile:custom]\nspec=inherit\n${source}\nomit-common=true\n`);
+    expect((await add('custom', ['--profile', 'custom'])).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    const common = (await readFile(path.join(skill, 'prompts', 'COMMON.md'), 'utf8')).trim();
+    expect(start.input).toStartWith(`${prompt}\n\nResponsibility:`);
+    expect(start.input).not.toContain(common);
+    expect(start.input).toContain(' --stdin with plain message text on stdin.');
+    expect(start.input).toContain('Report completion, checks, and blockers.');
+    expect(start.input).toContain('Assignment:\n<garcon-manager-message>\nImplement only the assigned module.');
+    expect(start.input.toLowerCase()).not.toContain('headcount');
+    expect(start.input).not.toContain('Team label:');
+    const listedPrompt = kind === 'inline' ? prompt : 'file: prompts/custom.md';
+    expect((await team('profiles')).out).toContain(`${listedPrompt}\tomit-common=true`);
+    expect((await add('ordinary')).code).toBe(0);
+    const ordinary = (await calls()).filter(c => c.command === 'start-async').at(-1);
+    expect(ordinary.input).toStartWith(`${common}\n\nDefault prompt.`);
+  });
+
+  test.each(['missing', 'empty'])('omit-common does not read a %s common file and applies to the configured default', async condition => {
+    const commonFile = path.join(skill, 'prompts', 'COMMON.md');
+    if (condition === 'missing') await rm(commonFile);
+    else await writeFile(commonFile, ' ');
+    const config = 'default-profile=custom\n[profile:custom]\nspec=inherit\nprompt=Custom instructions.\nomit-common=true\n';
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), config);
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.input).toStartWith('Custom instructions.\n\nResponsibility:');
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), config.replace('omit-common=true', 'omit-common=false'));
+    expect((await add('blocked')).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(1);
+  });
+
+  test('explicit omit-common=false includes the common prompt', async () => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), '[profile:default]\nspec=inherit\nprompt=Custom instructions.\nomit-common=false\n');
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    const common = (await readFile(path.join(skill, 'prompts', 'COMMON.md'), 'utf8')).trim();
+    expect(start.input).toStartWith(`${common}\n\nCustom instructions.`);
+    expect((await team('profiles')).out).not.toContain('omit-common=true');
+  });
+
+  test('invalid omit-common fails setup, profile listing, and admission before reservation', async () => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), '[profile:default]\nspec=inherit\nprompt=Custom instructions.\nomit-common=yes\n');
+    expect((await init()).code).not.toBe(0);
+    expect((await team('profiles')).code).not.toBe(0);
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test('relative prompt paths cannot escape the skill, point at root files, or resolve to directories', async () => {
+    const outside = path.join(root, 'outside.md');
+    await writeFile(outside, 'Outside content');
+    await symlink(outside, path.join(skill, 'prompts', 'escape.md'));
+    await symlink(root, path.join(skill, 'prompts', 'outside'));
+    await mkdir(path.join(skill, 'prompts', 'directory'));
+    for (const file of ['../outside.md', 'prompts/../../outside.md', '~/outside.md', '$HOME/outside.md',
+      'C:\\outside\\file.md', 'SKILL.md', 'prompts/escape.md', 'prompts/outside/outside.md', 'prompts/directory']) {
+      await writeFile(path.join(teamDir, 'garcon-manager.conf'), `[profile:default]\nspec=inherit\nprompt-file=${file}\n`);
+      expect((await add()).code).not.toBe(0);
+      expect((await state()).members).toHaveLength(0);
+    }
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test.each([false, true])('absolute external prompt files load literally with omit-common=%s', async omit => {
+    const file = path.join(root, 'custom agent $literal #1.md');
+    const prompt = 'External custom role.\nLiteral $(touch never-execute) and ${HOME}.';
+    await writeFile(file, prompt);
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      `[profile:default]\nspec=inherit\nprompt-file=${file}\nomit-common=${omit}\n`);
+    expect((await init()).code).toBe(0);
+    expect((await team('profiles')).out).toContain(`file: ${file}`);
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    const common = (await readFile(path.join(skill, 'prompts', 'COMMON.md'), 'utf8')).trim();
+    expect(start.input).toStartWith(omit ? `${prompt}\n\nResponsibility:` : `${common}\n\n${prompt}`);
+    expect(start.input).toContain(' --stdin with plain message text on stdin.');
+    expect(await stat(path.join(root, 'never-execute')).then(() => true, () => false)).toBe(false);
+  });
+
+  test('absolute symlinks may select external prompts while relative symlink escapes remain forbidden', async () => {
+    const external = path.join(root, 'external.md');
+    const link = path.join(skill, 'prompts', 'custom-link.md');
+    await writeFile(external, 'External role through an explicit absolute symlink.');
+    await symlink(external, link);
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      `[profile:default]\nspec=inherit\nprompt-file=${link}\n`);
+    expect((await add('absolute')).code).toBe(0);
+    expect((await calls()).find(c => c.command === 'start-async').input).toContain('External role through an explicit absolute symlink.');
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      '[profile:default]\nspec=inherit\nprompt-file=prompts/custom-link.md\n');
+    expect((await add('relative')).err).toContain('outside the skill directory');
+    expect((await state()).members).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(1);
+  });
+
+  test.each(['missing', 'empty', 'directory', 'dangling'])('invalid absolute prompt files block admission: %s', async kind => {
+    const file = path.join(root, 'external-prompt');
+    if (kind === 'empty') await writeFile(file, ' \n');
+    if (kind === 'directory') await mkdir(file);
+    if (kind === 'dangling') await symlink(path.join(root, 'missing-target'), file);
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      `[profile:default]\nspec=inherit\nprompt-file=${file}\n`);
+    expect((await init()).code).toBe(0);
+    expect((await team('profiles')).code).toBe(0);
+    const before = await calls();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect(await calls()).toEqual(before);
+  });
+
+  test('setup and profile listing reject forbidden prompt paths before a hire is attempted', async () => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), '[profile:default]\nspec=inherit\nprompt-file=../outside.md\n');
+    expect((await init()).code).not.toBe(0);
+    expect((await team('profiles')).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test('missing or empty common prompt blocks admission by default', async () => {
+    const common = path.join(skill, 'prompts', 'COMMON.md');
+    await writeFile(common, ' ');
+    expect((await add()).code).not.toBe(0);
+    await rm(common);
+    expect((await add('find', ['--profile', 'find'])).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test('configured default profile takes precedence when --profile is omitted', async () => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), 'default-profile=fast\n[profile:fast]\nspec=codex:fast-model:low\nprompt=Be focused.\n');
+    expect((await add()).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ profile: 'fast', spec: { model: 'fast-model' } });
+  });
+
+  test.each(['pi', 'opencode'])('native %s model namespaces are not API providers', async agent => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), `[profile:default]\nspec=${agent}:vendor/model:high\nprompt=Own the task.\n`);
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.args[start.args.indexOf('--model') + 1]).toBe('vendor/model');
+    expect(start.args).not.toContain('--provider');
+  });
+
+  test('opaque colon-bearing model values and explicit provider names pass unchanged', async () => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), '[profile:default]\nspec=codex:endpoint:raw:model:high\nprovider=My Provider\nendpoint=endpoint\nprompt=Own the task.\n');
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.args[start.args.indexOf('--model') + 1]).toBe('endpoint:raw:model');
+    expect(start.args[start.args.indexOf('--provider') + 1]).toBe('My Provider');
+    expect(start.args[start.args.indexOf('--endpoint') + 1]).toBe('endpoint');
+  });
+
+  test.each(['C:\\project\\repo', '\\\\host\\share\\repo'])('preserves executor-local absolute path %s', async project => {
+    settings.parent.projectPath = project;
+    await mock();
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.args[start.args.indexOf('--cwd') + 1]).toBe(project);
+  });
+
+  test('explicit profiles need execution context, not an inheritable parent model', async () => {
+    settings.parent.model = null;
+    await mock();
+    expect((await init()).code).toBe(0);
+    expect((await add('inherit')).code).not.toBe(0);
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), '[profile:default]\nspec=codex:explicit:high\nprompt=Own the task.\n');
+    expect((await add('explicit')).code).toBe(0);
+  });
+
+  test('native inheritance keeps native routing and supports legacy local executors', async () => {
+    settings.parent.apiProviderId = null;
+    settings.parent.modelEndpointId = null;
+    settings.parent.modelProtocol = null;
+    settings.parent.executorId = null;
+    await mock();
+    expect((await add()).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.args).not.toContain('--provider');
+    expect(start.args[start.args.indexOf('--executor') + 1]).toBe('local');
+  });
+
+  test('inherited native models cannot silently switch to a custom provider', async () => {
+    settings.parent.apiProviderId = null;
+    settings.parent.modelEndpointId = null;
+    settings.parent.modelProtocol = null;
+    settings.models = [{ value: 'custom:parent-model', rawModel: 'parent-model', providerId: 'custom' }];
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test.each(['modelEndpointId', 'modelProtocol', 'apiProviderId'])('incomplete inherited route fails before reserving a label: %s', async field => {
+    settings.parent[field] = null;
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test('inherited provider IDs cannot fall back to another provider display name', async () => {
+    settings.models = [{ value: 'parent-model', rawModel: 'parent-model', providerId: 'replacement-id',
+      endpointId: 'endpoint-id', protocol: 'openai-compatible' }];
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test.each(['endpointId', 'protocol'])('routed inheritance rejects changed %s before reservation', async field => {
+    const model: any = { value: 'parent-model', rawModel: 'parent-model', providerId: 'provider-id',
+      endpointId: 'endpoint-id', protocol: 'openai-compatible' };
+    model[field] = 'different';
+    settings.models = [model];
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test('routed exact-value collisions cannot silently change inherited raw models', async () => {
+    settings.parent.model = 'east:qwen';
+    settings.parent.modelEndpointId = 'east';
+    settings.models = ['qwen', 'east:qwen'].map(rawModel => ({ value: `east:${rawModel}`, rawModel,
+      providerId: 'provider-id', endpointId: 'east', protocol: 'openai-compatible' }));
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test('native exact-value matches cannot silently change inherited raw models', async () => {
+    settings.parent.apiProviderId = settings.parent.modelEndpointId = settings.parent.modelProtocol = null;
+    settings.models = [{ value: 'parent-model', rawModel: 'different', providerId: null, endpointId: null, protocol: null }];
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test('exact native catalog values take precedence over routed raw-model matches', async () => {
+    settings.parent.apiProviderId = null;
+    settings.parent.modelEndpointId = null;
+    settings.parent.modelProtocol = null;
+    settings.models = [{ value: 'parent-model', rawModel: 'parent-model', providerId: null, endpointId: null },
+      { value: 'route:parent-model', rawModel: 'parent-model', providerId: 'custom', endpointId: 'route' }];
+    await mock();
+    expect((await add()).code).toBe(0);
+  });
+
+  test('roster descriptions persist across setup and work offline', async () => {
+    await add();
+    expect((await team('describe', 'builder', '--description', 'Own rollout verification')).code).toBe(0);
+    expect((await init()).code).toBe(0);
+    settings.offline = true;
+    await mock();
+    const roster = await team('roster', '--json');
+    expect(roster.code).toBe(0);
+    expect(JSON.parse(roster.out).members[0].description).toBe('Own rollout verification');
+    expect((await team('describe', 'builder', '--description', 'Awaiting rollout')).code).toBe(0);
+    expect((await init()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(1);
+  });
+
+  test('retirement retains history and refuses busy or queued members', async () => {
+    await add();
+    for (const field of ['busy', 'queued', 'paused']) {
+      settings[field] = true;
+      await mock();
+      expect((await team('remove-agent', 'builder')).code).not.toBe(0);
+      settings[field] = false;
+    }
+    await mock();
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect(JSON.parse((await team('roster', '--json')).out).members).toHaveLength(0);
+    expect(JSON.parse((await team('roster', '--all', '--json')).out).members[0].status).toBe('retired');
+    expect((await add()).code).not.toBe(0);
+    expect((await calls()).filter(c => ['stop', 'archive', 'delete'].includes(c.command))).toHaveLength(0);
+  });
+
+  test('retirement handles externally deleted chats but refuses uncertain status failures', async () => {
+    await add();
+    settings.statusExit2 = true;
+    await mock();
+    expect((await team('remove-agent', 'builder')).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('active');
+    settings.statusExit2 = false;
+    settings.statusFailure = true;
+    await mock();
+    expect((await team('remove-agent', 'builder')).code).not.toBe(0);
+    settings.missing = true;
+    await mock();
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'missing-chat' });
+  });
+
+  test('ordinary retirement is idempotent without rewriting state or querying Garcon', async () => {
+    await add();
+    const result = await team('remove-agent', 'builder');
+    expect(result.code).toBe(0);
+    expect(result.out).toBe('Removed builder. Chat and transcript retained.\n');
+    const saved = await readFile(path.join(teamDir, 'state.json'), 'utf8');
+    const previousCalls = await calls();
+    settings.offline = true;
+    await mock();
+    expect(await team('remove-agent', 'builder')).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
+    const unresolved = await team('remove-agent', 'builder', '--unresolved');
+    expect(unresolved.code).toBe(1);
+    expect(unresolved.err).toContain('--unresolved applies only to unresolved launches');
+    expect(await readFile(path.join(teamDir, 'state.json'), 'utf8')).toBe(saved);
+    expect(await calls()).toEqual(previousCalls);
+  });
+
+  test('describing unresolved launches only updates local metadata', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    await rm(path.join(root, 'child.json'));
+    for (const retired of [false, true]) {
+      if (retired) expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+      const before = (await state()).members[0];
+      const previousCalls = await calls();
+      const description = retired ? 'Still awaiting evidence' : 'Awaiting evidence';
+      const result = await team('describe', 'builder', '--description', `  ${description}  `);
+      expect(result.code).toBe(0);
+      expect(result.out).toBe(`Updated builder: ${description}\n`);
+      const after = (await state()).members[0];
+      expect({ ...after, updatedAt: before.updatedAt }).toEqual({ ...before, description });
+      expect(await calls()).toEqual(previousCalls);
+    }
+  });
+
+  test('unresolved retirement is explicit, preserves reservations, and permits late recovery', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+    const child = await readFile(path.join(root, 'child.json'), 'utf8');
+    await rm(path.join(root, 'child.json'));
+    expect((await team('remove-agent', 'builder')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'unresolved' });
+    expect((await add()).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    await writeFile(path.join(root, 'child.json'), child);
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+    expect((await team('recover', 'builder')).code).toBe(0);
+    expect((await state()).members[0].status).toBe('active');
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+  });
+
+  test('option terminators survive locking and callers cannot bypass flock with --locked', async () => {
+    expect((await execute([path.join(teamDir, 'add-agent'), '--description', 'Own tests', '--stdin', '--', 'builder'], 'Work.')).code).toBe(0);
+    expect((await team('remove-agent', '--', 'builder')).code).toBe(0);
+    expect((await team('roster', '--locked')).code).not.toBe(0);
+  });
+
+  test('spawn failures retain recovery guidance', async () => {
+    const direct = path.join(root, 'direct-cli');
+    await writeFile(direct, '#!/usr/bin/env bun\n' + await readFile(path.join(import.meta.dir, 'fake-cli.ts'), 'utf8'), { mode: 0o700 });
+    const saved = await state();
+    saved.cli = [direct];
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    settings.removeCliAfterCatalog = true;
+    await mock();
+    const result = await add();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('Use team recover builder');
+    expect((await state()).members[0].status).toBe('pending');
+  });
+
+  test('duplicate labels cannot create duplicate children', async () => {
+    expect((await add()).code).toBe(0);
+    expect((await add()).code).not.toBe(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(1);
+  });
+
+  test('lost start output leaves a recoverable reservation without relaunching', async () => {
+    settings.mode = 'lost';
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('pending');
+    expect((await add()).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder')).code).not.toBe(0);
+    expect((await team('recover', 'builder')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', chatId: '1794685278640001' });
+    expect((await state()).members[0].initialTurnId).toBeUndefined();
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(1);
+  });
+
+  test('zero or multiple recovery matches retain reservations', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    await rm(path.join(root, 'child.json'));
+    expect((await team('recover', 'builder')).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('pending');
+    settings.mode = 'lost';
+    settings.multiple = true;
+    await mock();
+    await add('second');
+    expect((await team('recover', 'second')).code).not.toBe(0);
+    expect((await state()).members[1].status).toBe('pending');
+  });
+
+  test('known rejections are recorded and can be retired without remote work', async () => {
+    settings.mode = 'rejected';
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('rejected');
+    const previousCalls = await calls();
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(1);
+    expect((await state()).members[0].status).toBe('rejected');
+    expect(await team('remove-agent', 'builder')).toMatchObject({ code: 0, out: 'Removed rejected start: builder. No chat was accepted.\n' });
+    expect((await state()).members[0].status).toBe('retired');
+    expect(await calls()).toEqual(previousCalls);
+  });
+
+  test('duplicate receipts retain exact accepted handles', async () => {
+    settings.duplicate = true;
+    await mock();
+    expect((await add()).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', initialTurnId: 'turn-accepted' });
+    expect((await state()).members[0].acceptance.receipt.status).toBe('duplicate');
+  });
+
+  test('a receipt for a different command does not prove start acceptance', async () => {
+    settings.commandType = 'agent-run';
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('pending');
+  });
+
+  test('accepted work is retained even when title update exits nonzero', async () => {
+    settings.mode = 'title-failure';
+    await mock();
+    const result = await add();
+    expect(result.code).toBe(0);
+    expect(result.err).toContain('accepted despite CLI exit');
+    expect((await state()).members[0].status).toBe('active');
+  });
+
+  test('mismatched parent receipt is not accepted', async () => {
+    settings.wrongParent = true;
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('pending');
+  });
+
+  test('invalid requests fail before submission and do not reserve labels', async () => {
+    expect((await add('unknown', ['--profile', 'missing'])).code).not.toBe(0);
+    expect((await add('empty', [], ' ')).code).not.toBe(0);
+    expect((await add('large', [], 'a'.repeat(48 * 1024))).code).not.toBe(0);
+    expect((await add('../escape')).code).not.toBe(0);
+    expect((await team('add-agent', 'missing', '--stdin')).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), '[profile:default]\nspec=inherit\nprompt-file=prompts/missing.md\n');
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test('recovery rejects a same-tag child without delegation lineage', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    const file = path.join(root, 'child.json');
+    const child = JSON.parse(await readFile(file, 'utf8'));
+    child.parentRelation = 'fork';
+    await writeFile(file, JSON.stringify(child));
+    expect((await team('recover', 'builder')).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('pending');
+  });
+
+  test('different lead chats have independent rosters', async () => {
+    await add();
+    settings.parent.id = '1794685278640002';
+    await mock();
+    expect((await init(settings.parent.id, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    const other = path.join(configDir, 'garcon-manager', settings.parent.id, 'team');
+    expect((await execute([other, 'roster'])).out).toContain('Roster empty');
+    expect((await state()).members).toHaveLength(1);
+  });
+
+  test('bound CLI preserves the original authority despite later environment changes', async () => {
+    env.GARCON_CONFIG_DIR = '/other';
+    env.GARCON_RUNTIME = 'controller';
+    const result = await execute([path.join(teamDir, 'garcon-cli'), 'search', 'needle', '--filter', 'id:1794685278640001', '--json']);
+    expect(result.code).toBe(0);
+    const last = (await calls()).at(-1);
+    expect(last.args.slice(0, 4)).toEqual(['--config-dir', configDir, '--runtime', 'executor']);
+  });
+
+  test('bound CLI refuses explicit connection overrides without executing them', async () => {
+    const before = (await calls()).length;
+    for (const args of [['--runtime', 'controller', '--version'], ['status', leadId, '--config-dir=/other'], ['--server=http://other', '--version']]) {
+      expect((await execute([path.join(teamDir, 'garcon-cli'), ...args])).code).not.toBe(0);
+    }
+    expect((await calls()).length).toBe(before);
+    expect((await execute([path.join(teamDir, 'garcon-cli'), 'search', '--', '--runtime'])).code).toBe(0);
+  });
+
+  test('concurrent hires cannot race the roster', async () => {
+    settings.delay = 300;
+    await mock();
+    const results = await Promise.all([add('one'), add('two')]);
+    expect(results.map(r => r.code).sort()).toEqual([0, 75]);
+    expect((await state()).members).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(1);
+  });
+
+  test('state symlinks are rejected without replacing their targets', async () => {
+    const original = path.join(root, 'original.json');
+    await writeFile(original, 'do not alter');
+    await rm(path.join(teamDir, 'state.json'));
+    await symlink(original, path.join(teamDir, 'state.json'));
+    expect((await init()).code).not.toBe(0);
+    expect(await readFile(original, 'utf8')).toBe('do not alter');
+  });
+});
+
+describe('manager profiles', () => {
+  test('setup copies shared config once and preserves manager-local edits across reinitialization', async () => {
+    const seed = path.join(configDir, 'garcon-manager.conf');
+    const local = path.join(teamDir, 'garcon-manager.conf');
+    const source = await readFile(seed, 'utf8');
+    expect(await readFile(local, 'utf8')).toBe(source);
+    expect((await stat(local)).mode & 0o777).toBe(0o600);
+    expect((await team('modify-profile', 'default', '--disable-reply')).code).toBe(0);
+    const modified = await readFile(local, 'utf8');
+    expect(await readFile(seed, 'utf8')).toBe(source);
+    await writeFile(seed, 'invalid shared seed');
+    const result = await init();
+    expect(result.code).toBe(0);
+    expect(result.out).toContain(`config: ${local}`);
+    expect(await readFile(local, 'utf8')).toBe(modified);
+    expect((await add()).code).toBe(0);
+    expect((await state()).members[0].replyToken).toBeUndefined();
+  });
+
+  test('existing teams without a local config migrate from the seed without changing their roster', async () => {
+    await add();
+    const saved = await state();
+    const local = path.join(teamDir, 'garcon-manager.conf');
+    await rm(local);
+    const seed = '[profile:default]\nspec=inherit\nprompt=Fresh seed.\nreply=false\n';
+    await writeFile(path.join(configDir, 'garcon-manager.conf'), seed);
+    expect((await init()).code).toBe(0);
+    expect(await readFile(local, 'utf8')).toBe(seed);
+    expect(await state()).toEqual(saved);
+  });
+
+  test('profile mutations are local and do not change existing agents or another manager', async () => {
+    await add();
+    const saved = await state();
+    expect((await team('modify-profile', 'default', '--disable-reply', '--omit-common')).code).toBe(0);
+    expect(await state()).toEqual(saved);
+    settings.parent.id = '1794685278640002';
+    await mock();
+    expect((await init(settings.parent.id, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    const otherDir = path.join(configDir, 'garcon-manager', settings.parent.id);
+    const other = parseConfig(await readFile(path.join(otherDir, 'garcon-manager.conf'), 'utf8'));
+    expect(other.profiles.get('default')?.reply).toBeUndefined();
+    expect(other.profiles.get('default')?.['omit-common']).toBeUndefined();
+  });
+
+  test('stdin profiles preserve multiline text, accept alias specs, and apply both defaults', async () => {
+    const local = path.join(teamDir, 'garcon-manager.conf');
+    const seed = await readFile(path.join(configDir, 'garcon-manager.conf'), 'utf8');
+    await writeFile(local, await readFile(local, 'utf8') + '\n[spec-alias]\ncustom-spec=claude:review-model\n');
+    const prompt = 'Custom instructions.\nLiteral # = ${HOME} and $(touch never-execute).\n';
+    const before = await calls();
+    const result = await execute([path.join(teamDir, 'team'), 'add-profile', 'custom-role', '--stdin',
+      '--spec', 'custom-spec:high', '--omit-common', '--disable-reply'], prompt);
+    expect(result.code).toBe(0);
+    expect(await calls()).toEqual(before);
+    const config = await managerConfig();
+    const profile = config.profiles.get('custom-role')!;
+    expect(profile).toMatchObject({ spec: 'custom-spec:high', 'omit-common': 'true', reply: 'false' });
+    expect(profile.prompt).toBeUndefined();
+    expect(await readFile(profile['prompt-file']!, 'utf8')).toBe(prompt);
+    expect((await stat(profile['prompt-file']!)).mode & 0o777).toBe(0o600);
+    expect((await stat(path.dirname(profile['prompt-file']!))).mode & 0o777).toBe(0o700);
+    expect(config.aliases.get('custom-spec')).toBe('claude:review-model');
+    expect(await readFile(path.join(configDir, 'garcon-manager.conf'), 'utf8')).toBe(seed);
+    expect((await team('profiles')).out).toContain('omit-common=true\treply=false');
+    expect((await add('custom', ['--profile', 'custom-role'])).code).toBe(0);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.input).toStartWith(prompt.trim() + '\n\nResponsibility:');
+    expect(start.args[start.args.indexOf('--agent') + 1]).toBe('claude');
+    expect(start.args[start.args.indexOf('--model') + 1]).toBe('review-model');
+    expect((await state()).members[0].replyToken).toBeUndefined();
+    expect(await stat(path.join(root, 'never-execute')).then(() => true, () => false)).toBe(false);
+  });
+
+  test('file profiles default to inheritance and can be modified without overwriting source files', async () => {
+    const source = path.join(root, 'outside-profile.md');
+    await writeFile(source, 'Original external instructions.');
+    expect((await team('add-profile', 'custom', '--prompt-file', source)).code).toBe(0);
+    expect((await managerConfig()).profiles.get('custom')).toEqual({ spec: 'inherit', 'prompt-file': source });
+    expect((await team('modify-profile', 'custom', '--spec', 'codex:new-model:high', '--disable-reply', '--omit-common')).code).toBe(0);
+    const before = (await managerConfig()).profiles.get('custom')!;
+    expect((await execute([path.join(teamDir, 'team'), 'modify-profile', 'custom', '--stdin'], 'Updated\nmultiline.')).code).toBe(0);
+    const updated = (await managerConfig()).profiles.get('custom')!;
+    expect(updated).toMatchObject({ spec: before.spec, reply: 'false', 'omit-common': 'true' });
+    expect(updated['prompt-file']).not.toBe(source);
+    expect(await readFile(source, 'utf8')).toBe('Original external instructions.');
+    expect((await team('modify-profile', 'custom', '--include-common', '--enable-reply')).code).toBe(0);
+    expect((await managerConfig()).profiles.get('custom')).toMatchObject({ 'omit-common': 'false', reply: 'true' });
+    expect((await add('custom', ['--profile', 'custom'])).code).toBe(0);
+    expect((await state()).members[0].replyToken).toBeDefined();
+    expect((await team('remove-profile', 'custom')).code).toBe(0);
+    expect((await managerConfig()).profiles.has('custom')).toBe(false);
+    expect((await state()).members[0].status).toBe('active');
+    expect(await readFile(updated['prompt-file']!, 'utf8')).toBe('Updated\nmultiline.');
+  });
+
+  test('modifying inline profiles switches sources cleanly and inherit clears routing overrides', async () => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      '[profile:default]\nspec=codex:explicit:high\nprovider=Old Provider\nendpoint=old\nprompt=Inline text.\n');
+    expect((await team('modify-profile', 'default', '--spec', 'inherit', '--prompt-file', 'prompts/REVIEW.md')).code).toBe(0);
+    expect((await managerConfig()).profiles.get('default')).toEqual({ spec: 'inherit', 'prompt-file': 'prompts/REVIEW.md' });
+  });
+
+  test('reply overrides take precedence over profile defaults and conflicting flags are rejected', async () => {
+    expect((await team('modify-profile', 'default', '--disable-reply')).code).toBe(0);
+    expect((await add('enabled', ['--enable-reply'])).code).toBe(0);
+    expect((await state()).members[0].replyToken).toBeDefined();
+    expect((await add('default-off')).code).toBe(0);
+    expect((await state()).members[1].replyToken).toBeUndefined();
+    expect((await team('modify-profile', 'default', '--enable-reply')).code).toBe(0);
+    expect((await add('disabled', ['--disable-reply'])).code).toBe(0);
+    expect((await state()).members[2].replyToken).toBeUndefined();
+    const before = await calls();
+    expect((await add('conflict', ['--enable-reply', '--disable-reply'])).code).not.toBe(0);
+    expect((await register(undefined, undefined, 'conflict', ['--enable-reply', '--disable-reply'])).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+    expect((await state()).members).toHaveLength(3);
+  });
+
+  test('profile commands cannot silently trim a prompt path to a different file', async () => {
+    const source = path.join(root, 'custom.md');
+    await writeFile(source, 'Different instructions.');
+    await writeFile(`${source} `, 'Selected instructions.');
+    const file = path.join(teamDir, 'garcon-manager.conf');
+    const original = await readFile(file, 'utf8');
+    for (const action of ['add-profile', 'modify-profile']) {
+      const profile = action === 'add-profile' ? 'custom' : 'default';
+      const result = await team(action, profile, '--prompt-file', `${source} `);
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain('surrounding whitespace');
+      expect(await readFile(file, 'utf8')).toBe(original);
+    }
+  });
+
+  test('absolute prompt paths preserve filesystem symlink and parent traversal semantics', async () => {
+    await mkdir(path.join(root, 'sub', 'nested'), { recursive: true });
+    await symlink(path.join(root, 'sub', 'nested'), path.join(root, 'link'));
+    await writeFile(path.join(root, 'role.md'), 'Wrong instructions.');
+    await writeFile(path.join(root, 'sub', 'role.md'), 'Selected instructions.');
+    const file = `${root}/link/../role.md`;
+    expect((await team('add-profile', 'literal-path', '--prompt-file', file, '--omit-common')).code).toBe(0);
+    expect((await add('literal', ['--profile', 'literal-path'])).code).toBe(0);
+    expect((await calls()).find(c => c.command === 'start-async').input).toStartWith('Selected instructions.');
+  });
+
+  test.each([Buffer.alloc(48 * 1024 + 1, 'a'), Buffer.from('text\0binary'), Buffer.from([0xff, 0xfe, 0x61])])('invalid prompt bytes fail before mutation and submission: %#', async bytes => {
+    const file = path.join(root, 'invalid-prompt.md');
+    await writeFile(file, bytes);
+    const configFile = path.join(teamDir, 'garcon-manager.conf');
+    const before = await readFile(configFile, 'utf8');
+    expect((await team('add-profile', 'invalid', '--prompt-file', file)).code).not.toBe(0);
+    expect(await readFile(configFile, 'utf8')).toBe(before);
+    await writeFile(configFile, `[profile:default]\nspec=inherit\nprompt-file=${file}\n`);
+    const previous = await calls();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect(await calls()).toEqual(previous);
+  });
+
+  test('invalid profile changes leave config, prompts, and roster untouched', async () => {
+    const file = path.join(teamDir, 'garcon-manager.conf');
+    const original = await readFile(file, 'utf8');
+    const roster = await state();
+    const previousCalls = await calls();
+    for (const args of [
+      ['add-profile', 'default', '--stdin'], ['add-profile', 'new'], ['add-profile', '../bad', '--stdin'],
+      ['add-profile', 'new', '--stdin', '--prompt-file', 'prompts/FIND.md'],
+      ['add-profile', 'new', '--stdin', '--spec', 'not-a-spec'],
+      ['add-profile', 'new', '--stdin', '--spec', 'inherit\n[profile:injected]\nspec=inherit\nprompt=Injected'],
+      ['add-profile', 'new', '--prompt-file', '/missing/prompt.md'],
+      ['add-profile', 'new', '--prompt-file', '/missing\n[profile:injected]\nspec=inherit\nprompt=Injected'],
+      ['modify-profile', 'missing', '--stdin'], ['modify-profile', 'default'],
+      ['modify-profile', 'default', '--enable-reply', '--disable-reply'],
+      ['modify-profile', 'default', '--omit-common', '--include-common'],
+      ['modify-profile', 'default', '--spec', ' inherit '],
+      ['modify-profile', 'default', '--spec', ' codex:model:high '],
+      ['remove-profile', 'default'], ['remove-profile', 'missing'], ['remove-profile', 'review', '--stdin'],
+    ]) expect((await execute([path.join(teamDir, 'team'), ...args], 'Prompt')).code).not.toBe(0);
+    for (const input of ['', ' \n', 'a\0b', 'a'.repeat(48 * 1024 + 1)]) {
+      expect((await execute([path.join(teamDir, 'team'), 'add-profile', 'new', '--stdin'], input)).code).not.toBe(0);
+    }
+    expect(await readFile(file, 'utf8')).toBe(original);
+    expect(await state()).toEqual(roster);
+    expect(await calls()).toEqual(previousCalls);
+    expect(await stat(path.join(teamDir, 'profile-prompts')).then(() => true, () => false)).toBe(false);
+  });
+
+  test('profile operations work offline and cannot bypass the team lock', async () => {
+    settings.offline = true;
+    await mock();
+    const before = await calls();
+    expect((await team('add-profile', 'offline', '--prompt-file', 'prompts/FIND.md')).code).toBe(0);
+    expect((await team('modify-profile', 'offline', '--disable-reply')).code).toBe(0);
+    expect((await team('remove-profile', 'offline')).code).toBe(0);
+    expect(await calls()).toEqual(before);
+    const lock = await Bun.file(path.join(teamDir, '.lock')).exists();
+    expect(lock).toBe(true);
+    const result = await execute(['flock', path.join(teamDir, '.lock'), path.join(teamDir, 'team'),
+      'add-profile', 'blocked', '--prompt-file', 'prompts/FIND.md']);
+    expect(result.code).toBe(75);
+    expect((await managerConfig()).profiles.has('blocked')).toBe(false);
+  });
+});
+
+describe('label messaging', () => {
+  test('messages use the pinned connection, styled envelopes, and durable acceptance receipts', async () => {
+    const started = await add();
+    expect(started.code).toBe(0);
+    expect(started.out).not.toContain('1794685278640001');
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.args).toContain('--message-title');
+    expect(start.args).toContain('--collapsible');
+    expect(start.input).toContain('<garcon-manager-message>\nImplement only the assigned module.\n</garcon-manager-message>');
+    expect((await team('roster')).out).not.toContain('1794685278640001');
+    env.GARCON_CONFIG_DIR = '/other';
+    env.GARCON_RUNTIME = 'controller';
+    const body = 'Review "quotes", <garcon-manager-reply>example</garcon-manager-reply>, and literal $(touch unwanted).';
+    expect(await message('builder', body)).toMatchObject({ code: 0, out: 'Message accepted for builder (new turn).\n' });
+    const sent = (await calls()).at(-1);
+    expect(sent.args.slice(0, 4)).toEqual(['--config-dir', configDir, '--runtime', 'executor']);
+    expect(sent.args.slice(4)).toEqual(['resume-async', '1794685278640001', '--allow-steer', '--json',
+      '--message-title', 'Manager message', '--color', '#0F766E', '--collapsible', '-']);
+    const [record] = await deliveries();
+    expect(sent.input).toBe(`<garcon-manager-message ref="${record.reference}">\n${body}\n</garcon-manager-message>\n`);
+    expect(record).toMatchObject({ status: 'accepted', direction: 'message', label: 'builder', content: sent.input,
+      envelope: { delivery: 'new-turn', receipt: { turnId: 'message-turn' } } });
+    expect((await stat(path.join(teamDir, 'messages', record.reference + '.json'))).mode & 0o777).toBe(0o600);
+    expect((await state()).members[0].lastTurnId).toBe('message-turn');
+    expect(await stat(path.join(root, 'unwanted')).then(() => true, () => false)).toBe(false);
+    settings.busy = true;
+    await mock();
+    expect((await message()).out).toContain('(steered)');
+  });
+
+  test('replies are fixed-destination, styled, ID-free to the agent, and cannot override bindings', async () => {
+    await add();
+    const file = await replyFile();
+    const prompt = (await calls()).find(c => c.command === 'start-async').input;
+    const command = prompt.match(/^run (.+) --stdin with plain message text on stdin\.$/m)?.[1];
+    expect(command).toBeDefined();
+    expect(prompt).not.toContain('GARCON-MANAGER INSTRUCTIONS BEGIN');
+    expect(prompt).not.toContain('team message');
+    expect(prompt).not.toContain('builder');
+    expect(prompt).not.toContain(leadId);
+    expect(file).not.toContain(leadId);
+    expect((await stat(file)).mode & 0o777).toBe(0o700);
+    expect((await stat(path.dirname(file))).mode & 0o777).toBe(0o700);
+    const before = await state();
+    expect(await execute(['sh', '-c', `${command} --stdin`], 'Done; all checks passed.')).toMatchObject({ code: 0,
+      out: 'Reply accepted for manager (steered).\n' });
+    expect(await state()).toEqual(before);
+    const sent = (await calls()).at(-1);
+    const [record] = await deliveries();
+    expect(sent.input).toBe(`<garcon-manager-reply agent="builder" ref="${record.reference}">\nDone; all checks passed.\n</garcon-manager-reply>\n`);
+    expect(sent.args.slice(4)).toEqual(['resume-async', leadId, '--allow-steer', '--json',
+      '--message-title', 'builder reply', '--color', '#7C3AED', '--collapsible', '-']);
+    expect(record.direction).toBe('reply');
+    const previousCalls = await calls();
+    for (const args of [[], ['--stdin', 'someone'], ['--stdin', '--from', 'someone'],
+      ['--stdin', '--state', '/other/state.json'], ['--stdin', '--runtime', 'controller'], ['--stdin', '--', '--stdin']]) {
+      expect((await execute([file, ...args], 'Work')).code).not.toBe(0);
+    }
+    expect(await calls()).toEqual(previousCalls);
+  });
+
+  test.each([false, true])('no-reply omits the launcher and its instructions independently of omit-common=%s', async omit => {
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      `[profile:default]\nspec=inherit\nomit-common=${omit}\nprompt=Do the work.\n`);
+    expect((await add('builder', ['--disable-reply'])).code).toBe(0);
+    expect((await state()).members[0].replyToken).toBeUndefined();
+    expect(await stat(path.join(configDir, 'garcon-manager', 'replies')).then(() => true, () => false)).toBe(false);
+    const start = (await calls()).find(c => c.command === 'start-async');
+    expect(start.input).not.toContain(' --stdin with plain message text');
+    expect(start.input).not.toContain(leadId);
+    expect(start.input).not.toContain('garcon-cli');
+    expect((await message()).code).toBe(0);
+  });
+
+  test('children can reply before start acceptance without contending on the roster lock', async () => {
+    settings.replyDuringStart = true;
+    await mock();
+    expect((await add()).code).toBe(0);
+    expect(JSON.parse(await readFile(path.join(root, 'immediate-reply.json'), 'utf8'))).toMatchObject({ code: 0 });
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+    expect((await deliveries())[0].status).toBe('accepted');
+    expect((await state()).members[0].status).toBe('active');
+  });
+
+  test('reply and journal directory symlinks cannot redirect writes or cause submissions', async () => {
+    const outside = path.join(root, 'outside');
+    const replies = path.join(configDir, 'garcon-manager', 'replies');
+    await mkdir(outside);
+    await symlink(outside, replies);
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+    expect(await readdir(outside)).toEqual([]);
+    await rm(replies);
+    expect((await add()).code).toBe(0);
+    await symlink(outside, path.join(teamDir, 'messages'));
+    const before = await calls();
+    expect((await message()).code).not.toBe(0);
+    expect((await execute([await replyFile(), '--stdin'], 'Report')).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  test('setup refuses a corrupted reply token rather than installing outside its directory', async () => {
+    await add();
+    const saved = await state();
+    saved.members[0].replyToken = '../escape';
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    expect((await init()).err).toContain('invalid reply launcher token');
+    expect(await stat(path.join(configDir, 'garcon-manager', 'escape')).then(() => true, () => false)).toBe(false);
+  });
+
+  test('removal disables old reply launchers and restoration rotates them', async () => {
+    await add();
+    const file = await replyFile();
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    const before = await calls();
+    expect((await execute([file, '--stdin'], 'Late reply')).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+    expect((await register('1794685278640001', 'Resume work', 'builder', [])).code).toBe(0);
+    const replacement = await replyFile();
+    expect(replacement).not.toBe(file);
+    expect((await execute([file, '--stdin'], 'Stale reply')).code).not.toBe(0);
+    expect((await execute([replacement, '--stdin'], 'Current reply')).code).toBe(0);
+    await rm(replacement);
+    expect((await init()).code).toBe(0);
+    expect((await execute([replacement, '--stdin'], 'After setup')).code).toBe(0);
+  });
+
+  test('removed unresolved starts disable replies until explicit recovery', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    const file = await replyFile();
+    const child = await readFile(path.join(root, 'child.json'), 'utf8');
+    await rm(path.join(root, 'child.json'));
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await execute([file, '--stdin'], 'Late work')).code).not.toBe(0);
+    await writeFile(path.join(root, 'child.json'), child);
+    expect((await team('recover', 'builder')).code).toBe(0);
+    expect((await execute([file, '--stdin'], 'Recovered work')).code).toBe(0);
+  });
+
+  test.each(['pending', 'rejected', 'retired'])('messages refuse %s members without submitting', async status => {
+    if (status === 'pending') settings.mode = 'lost';
+    if (status === 'rejected') settings.mode = 'rejected';
+    await mock();
+    await add();
+    if (status === 'retired') await team('remove-agent', 'builder');
+    const before = await calls();
+    expect((await message()).code).not.toBe(0);
+    expect((await message('unknown')).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+    if (status === 'rejected') expect((await execute([await replyFile(), '--stdin'], 'Reply')).code).not.toBe(0);
+  });
+
+  test('invalid input is rejected before either direction submits or creates a journal', async () => {
+    await add();
+    const file = await replyFile();
+    const before = await calls();
+    for (const body of ['', ' \n', 'a\0b', 'a'.repeat(61_441), '\u00e9'.repeat(30_721)]) {
+      expect((await message('builder', body)).code).not.toBe(0);
+      expect((await execute([file, '--stdin'], body)).code).not.toBe(0);
+    }
+    expect((await team('message', 'builder')).code).not.toBe(0);
+    expect((await team('message', 'builder', '--stdin', '--from', leadId)).code).not.toBe(0);
+    expect((await team('message', 'builder', '--stdin', '--state', '/other/state.json')).err).toContain('state-bound');
+    expect(await calls()).toEqual(before);
+    expect(await stat(path.join(teamDir, 'messages')).then(() => true, () => false)).toBe(false);
+  });
+
+  test.each([
+    { resumeReceipt: { chatId: leadId } }, { resumeReceipt: { commandType: 'chat-start' } },
+    { resumeReceipt: { status: 'rejected' } }, { resumeReceipt: { turnId: '' } },
+    { delivery: 'queued' }, { resumeOutput: 'connection lost' },
+    { resumeOutput: '', resumeExit: 2 }, { resumeOutput: '{}' },
+  ])('uncertain delivery keeps evidence and never retries: %j', async failure => {
+    await add();
+    Object.assign(settings, failure);
+    await mock();
+    const result = await message();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('delivery unresolved');
+    expect(result.out).toBe('');
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+    expect((await deliveries())[0].status).toBe('unresolved');
+    expect((await state()).members[0].lastTurnId).toBeUndefined();
+  });
+
+  test('accepted duplicate receipts win over CLI failure without resubmission', async () => {
+    await add();
+    settings.resumeReceipt = { status: 'duplicate' };
+    settings.resumeExit = 3;
+    settings.resumeError = 'post-acceptance diagnostic';
+    await mock();
+    const result = await message();
+    expect(result.code).toBe(0);
+    expect(result.err).toContain('Message accepted despite CLI exit 3');
+    expect(result.err).toContain(settings.resumeError);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+    expect((await deliveries())[0].status).toBe('accepted');
+  });
+
+  test.each(['message', 'reply'])('failed %s preserves CLI diagnostics and gives audience-specific guidance', async direction => {
+    await add();
+    settings.resumeOutput = '';
+    settings.resumeError = `chat ${leadId} could not find a valid delivery route; inspect its active turn and paused or queued work in Garcon before retrying`;
+    await mock();
+    const before = await state();
+    const result = direction === 'reply' ? await execute([await replyFile(), '--stdin'], 'Report') : await message();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('delivery unresolved');
+    if (direction === 'reply') {
+      expect(result.err).not.toContain(leadId);
+      expect(result.err).not.toContain(settings.resumeError);
+      expect(result.err).toContain('diagnostic journaled');
+      expect(result.err).toContain('state the blocker in this chat and do not resend');
+      expect(result.err).not.toContain('inspect the recipient');
+    } else {
+      expect(result.err).toContain(settings.resumeError);
+      expect(result.err).toContain('inspect the recipient');
+    }
+    expect((await deliveries())[0]).toMatchObject({ direction, status: 'unresolved', errors: settings.resumeError + '\n' });
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+    expect(await state()).toEqual(before);
+  });
+
+  test.each(['message', 'reply'])('%s spawn failures retain the cause in stderr and the journal', async direction => {
+    await add();
+    const file = await replyFile();
+    const saved = await state();
+    saved.cli = [path.join(root, 'missing-cli')];
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    const before = await calls();
+    const result = direction === 'reply' ? await execute([file, '--stdin'], 'Report') : await message();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('delivery unresolved');
+    if (direction === 'reply') {
+      expect(result.err).toContain('diagnostic journaled');
+      expect(result.err).toContain('state the blocker in this chat and do not resend');
+      expect(result.err).not.toContain('inspect the recipient');
+    } else expect(result.err).toContain('missing-cli');
+    const [record] = await deliveries();
+    expect(record).toMatchObject({ direction, status: 'unresolved' });
+    expect(record.errors).toContain('missing-cli');
+    expect(await calls()).toEqual(before);
+    expect(await state()).toEqual(saved);
+  });
+
+  test('default import sends styled onboarding even when busy, without applying a profile', async () => {
+    settings.busy = true;
+    await mock();
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'), 'invalid config');
+    expect((await register(undefined, undefined, 'reviewer', [])).code).toBe(0);
+    const member = (await state()).members[0];
+    expect(member).toMatchObject({ label: 'reviewer', onboarding: 'accepted', lastTurnId: 'message-turn' });
+    expect(member.profile).toBeUndefined();
+    expect(member.initialTurnId).toBeUndefined();
+    const requests = (await calls()).filter(c => c.command === 'resume-async');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].input).toContain('Keep your current task and settings');
+    expect(requests[0].input).not.toContain(leadId);
+    expect(requests[0].input).not.toContain('reviewer');
+    expect(requests[0].input).not.toContain('GARCON-MANAGER INSTRUCTIONS BEGIN');
+    expect(requests[0].input).not.toContain('team message');
+    expect(requests[0].input).toContain(' --stdin with plain message text');
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+    const command = requests[0].input.match(/^run (.+) --stdin with plain message text on stdin\.$/m)?.[1];
+    expect(command).toBeDefined();
+    expect((await execute(['sh', '-c', `${command} --stdin`], 'Ready')).code).toBe(0);
+  });
+
+  test('cross-executor imports require no-reply before reserving or sending', async () => {
+    settings.memberChat = { executorId: 'another-executor' };
+    await mock();
+    const result = await register(undefined, undefined, 'remote', []);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('use --disable-reply');
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
+    expect((await register(undefined, undefined, 'remote')).code).toBe(0);
+    expect((await state()).members[0].replyToken).toBeUndefined();
+  });
+
+  test('onboarding uncertainty retains registration and exposes the distinction', async () => {
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    const result = await register(undefined, undefined, 'reviewer', []);
+    expect(result.code).not.toBe(0);
+    expect(result.out).toContain('Registered reviewer.');
+    expect(result.err).toContain('registration retained; onboarding not confirmed');
+    expect((await state()).members[0]).toMatchObject({ status: 'active', onboarding: 'pending' });
+    expect((await team('roster')).out).toContain('onboarding unconfirmed');
+    expect((await register(undefined, undefined, 'reviewer', [])).code).not.toBe(0);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('explicit onboarding recovery preserves the reply token and never hides a resend in a message', async () => {
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    await register(undefined, undefined, 'reviewer', []);
+    const original = (await state()).members[0];
+    const duplicate = await register(undefined, undefined, 'reviewer', []);
+    expect(duplicate.err).toContain('team onboard');
+    expect(duplicate.err).not.toContain('team recover');
+    expect((await team('onboard', 'reviewer')).code).not.toBe(0);
+    expect((await state()).members[0]).toEqual(original);
+    delete settings.resumeOutput;
+    await mock();
+    expect((await message('reviewer', 'Keep the current assignment.')).code).toBe(0);
+    expect((await calls()).at(-1).input).not.toContain(' --stdin with plain message text');
+    expect((await state()).members[0].onboarding).toBe('pending');
+    const before = (await calls()).filter(c => c.command === 'resume-async').length;
+    const result = await team('onboard', 'reviewer');
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('Reply instructions accepted for reviewer');
+    expect((await state()).members[0]).toMatchObject({ onboarding: 'accepted', replyToken: original.replyToken,
+      lastTurnId: 'message-turn' });
+    const request = (await calls()).at(-1);
+    expect(request.input).toContain('Keep your current task and settings');
+    expect(request.input).not.toContain(leadId);
+    expect(request.input).not.toContain('reviewer');
+    const command = request.input.match(/^run (.+) --stdin with plain message text on stdin\.$/m)?.[1];
+    expect(command).toBeDefined();
+    expect((await team('roster')).out).not.toContain('onboarding unconfirmed');
+    expect((await team('onboard', 'reviewer')).code).not.toBe(0);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(before + 1);
+    expect((await execute(['sh', '-c', `${command} --stdin`], 'Instructions received')).code).toBe(0);
+  });
+
+  test('unconfirmed onboarding removal is explicit and restoration rotates the reply token', async () => {
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    await register(undefined, undefined, 'reviewer', []);
+    const saved = await state();
+    const oldReply = await replyFile('reviewer');
+    const before = await calls();
+    expect((await team('remove-agent', 'reviewer')).err).toContain('onboarding is unconfirmed');
+    expect(await state()).toEqual(saved);
+    expect(await calls()).toEqual(before);
+    expect((await team('remove-agent', 'reviewer', '--unresolved')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'retired', onboarding: 'pending' });
+    expect((await state()).members[0].retirementReason).toBeUndefined();
+    expect((await execute([oldReply, '--stdin'], 'Late reply')).code).not.toBe(0);
+    expect((await team('recover', 'reviewer')).code).not.toBe(0);
+    expect((await team('onboard', 'reviewer')).code).not.toBe(0);
+    expect((await team('remove-agent', 'reviewer')).out).toContain('Already removed');
+    expect(await calls()).toEqual(before);
+    delete settings.resumeOutput;
+    await mock();
+    expect((await register(undefined, undefined, 'reviewer', [])).code).toBe(0);
+    const restored = (await state()).members[0];
+    expect(restored).toMatchObject({ status: 'active', onboarding: 'accepted' });
+    expect(restored.replyToken).not.toBe(saved.members[0].replyToken);
+    expect((await execute([oldReply, '--stdin'], 'Old reply')).code).not.toBe(0);
+  });
+
+  test('onboard refuses ineligible members and holds the roster lock', async () => {
+    await add();
+    await register();
+    const before = await calls();
+    for (const label of ['builder', 'existing', 'unknown']) expect((await team('onboard', label)).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    await register('1794685278640004', undefined, 'unconfirmed', []);
+    const saved = await state();
+    const previousCalls = await calls();
+    const result = await execute(['flock', path.join(teamDir, '.lock'), path.join(teamDir, 'team'), 'onboard', 'unconfirmed']);
+    expect(result.code).toBe(75);
+    expect(await state()).toEqual(saved);
+    expect(await calls()).toEqual(previousCalls);
+  });
+
+  test('rejected and removed-rejected inspections never recommend uncertain-start recovery', async () => {
+    settings.mode = 'rejected';
+    await mock();
+    await add();
+    const before = await calls();
+    for (const removed of [false, true]) {
+      if (removed) await team('remove-agent', 'builder');
+      const saved = await state();
+      for (const action of ['status', 'export', 'wait']) {
+        const result = await team(action, 'builder');
+        expect(result.code).not.toBe(0);
+        expect(result.err).toContain('no agent chat was accepted');
+        expect(result.err).not.toContain('recover');
+      }
+      expect(await state()).toEqual(saved);
+    }
+    expect(await calls()).toEqual(before);
+  });
+
+  test('unresolved inspections still recommend tagged launch recovery', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    const before = await calls();
+    for (const action of ['status', 'export', 'wait']) {
+      expect((await team(action, 'builder')).err).toContain('use team recover first');
+    }
+    expect(await calls()).toEqual(before);
+  });
+
+  test('new labels use letters/digits/dashes while existing labels and profile names remain compatible', async () => {
+    const before = await calls();
+    for (const label of ['bad_label', 'bad.label', '-bad', 'a'.repeat(65), 'white space', '../escape']) {
+      expect((await add(label)).code).not.toBe(0);
+      expect((await register(undefined, undefined, label)).code).not.toBe(0);
+    }
+    expect(await calls()).toEqual(before);
+    await writeFile(path.join(teamDir, 'garcon-manager.conf'),
+      'default-profile=custom.profile\n[profile:custom.profile]\nspec=inherit\nprompt=Work.\n');
+    expect((await add('Agent-1')).code).toBe(0);
+    const saved = await state();
+    saved.members[0].label = 'old_agent.v1';
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    expect((await message('old_agent.v1')).code).toBe(0);
+    expect((await team('remove-agent', 'old_agent.v1')).code).toBe(0);
+    expect((await register('1794685278640001', 'Restored', 'old_agent.v1')).code).toBe(0);
+    expect((await state()).members[0].label).toBe('old_agent.v1');
+  });
+
+  test('restoration requires the original label but ignores unrelated reservations of the chat ID', async () => {
+    await add();
+    await team('remove-agent', 'builder');
+    settings.mode = 'rejected';
+    await mock();
+    await add('1794685278640001');
+    expect((await register('1794685278640001', 'Work', 'different')).err).toContain('restore it using that label');
+    expect((await register('1794685278640001', 'Work', 'builder')).code).toBe(0);
+  });
+
+  test('label inspections resolve the chat and exact latest accepted turn without new submissions', async () => {
+    await add();
+    expect((await team('status', 'builder')).out).toBe('builder: idle; queued: 0; paused: no\n');
+    expect((await team('wait', 'builder')).code).toBe(0);
+    expect((await calls()).at(-1).args.slice(4)).toEqual(['wait', '1794685278640001', '--turn', 'turn-accepted', '--json']);
+    await message();
+    expect((await team('wait', 'builder')).code).toBe(0);
+    expect((await calls()).at(-1).args.slice(4)).toEqual(['wait', '1794685278640001', '--turn', 'message-turn', '--json']);
+    expect((await team('export', 'builder')).code).toBe(0);
+    expect((await calls()).at(-1).args.slice(4)).toEqual(['export', '1794685278640001', '--format', 'markdown']);
+    await register();
+    const before = await calls();
+    expect((await team('wait', 'existing')).err).toContain('no accepted turn recorded');
+    expect((await team('status', 'unknown')).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+  });
+});
+
+describe('one-shot agents and idle waits', () => {
+  async function nativeProfile(spec = 'claude:test-model:high', reply = false) {
+    const bin = path.join(root, 'bin');
+    await mkdir(bin, { recursive: true });
+    const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    for (const agent of ['codex', 'claude', 'pi', 'opencode']) {
+      const file = path.join(bin, agent);
+      await writeFile(file, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(path.join(skill, 'tests', 'fake-native.ts'))} ${agent} "$@"\n`, { mode: 0o700 });
+    }
+    env.PATH = `${bin}:${process.env.PATH}`;
+    env.HOME = root;
+    env.CODEX_HOME = path.join(root, '.codex');
+    settings.parent.projectPath = root;
+    await mock();
+    expect((await team('add-profile', 'oneshot', '--prompt-file', 'prompts/IMPLEMENT.md', '--one-shot', '--spec', spec,
+      reply ? '--enable-reply' : '--disable-reply')).code).toBe(0);
+  }
+  async function nativeCalls() {
+    return (await readFile(path.join(root, 'native-calls.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  }
+  async function runRecord(label = 'builder') {
+    const member = (await state()).members.find((m: any) => m.label === label);
+    return JSON.parse(await readFile(path.join(path.dirname(teamDir), 'runs', member.oneShot, 'run.json'), 'utf8'));
+  }
+
+  test.each(['codex:model:high', 'claude:model:high', 'pi:vendor:model:high', 'opencode:vendor:model:variant'])('native %s starts asynchronously and automatically delivers its final response', async spec => {
+    await nativeProfile(spec);
+    settings.nativeGate = true;
+    env.ANTHROPIC_API_KEY = 'test-only-do-not-inherit';
+    await mock();
+    const result = await add('builder', ['--profile', 'oneshot']);
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('Final response will arrive asynchronously');
+    const saved = await state();
+    const member = saved.members[0];
+    expect(member).toMatchObject({ status: 'active', context: { executor: 'launcher-host', permissions: 'native-cli' } });
+    expect(member.chatId).toBeUndefined();
+    expect(member.replyToken).toBeUndefined();
+    expect((await calls()).some(c => c.command === 'start-async')).toBe(false);
+    expect((await team('status', 'builder')).out).toContain('running');
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '0')).err).toContain('timed out');
+    expect((await message()).err).toContain('cannot receive follow-up');
+    expect((await team('remove-agent', 'builder')).err).toContain('one-shot agent is busy');
+    expect((await team('describe', 'builder', '--description', member.description)).code).toBe(0);
+    saved.members[0].updatedAt = (await state()).members[0].updatedAt;
+    await writeFile(path.join(root, 'release-native'), '');
+    const waited = await execute([path.join(teamDir, 'wait-agent'), 'builder', '--timeout-ms', '10000']);
+    expect(waited.code).toBe(0);
+    expect(waited.out).toContain('idle; result: finished; callback: accepted');
+    const requests = (await calls()).filter(c => c.command === 'resume-async');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].args).toContain('--allow-steer');
+    expect(requests[0].args[5]).toBe(leadId);
+    expect(requests[0].input).toContain('<garcon-manager-reply agent="builder"');
+    expect(requests[0].input).toContain('Final native response.');
+    expect((await team('export', 'builder')).out).toBe('Final native response.' + (spec.startsWith('claude') || spec.startsWith('pi') ? '\n' : ''));
+    expect(await state()).toEqual(saved);
+    const native = (await nativeCalls()).find(c => c.args[0] !== 'mcp');
+    expect(native.depth).toBe('1');
+    expect(native.input).toContain('Your final response is automatically delivered');
+    expect(native.input).not.toContain(leadId);
+    expect(native.input).not.toContain('builder');
+    expect(native.cwd).toContain(member.oneShot);
+    expect(native.cwd).not.toContain(leadId);
+    if (spec.startsWith('codex')) {
+      expect(native.args).toContain('--output-last-message');
+      expect(native.args).toContain('--ephemeral');
+      expect(native.args).toContain('mcp_servers={"test-server"={enabled=false}}');
+    } else if (spec.startsWith('claude')) {
+      expect(native.args).toContain('--no-session-persistence');
+      expect(native.anthropic).toBeUndefined();
+    } else if (spec.startsWith('pi')) expect(native.args).toContain('--no-session');
+    else expect(JSON.parse(native.config).agent.manager_report.permission.task).toBe('deny');
+    expect((await add('builder', ['--profile', 'oneshot'])).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect((await add('builder', ['--profile', 'oneshot'])).code).not.toBe(0);
+    expect((await team('recover', 'builder')).code).not.toBe(0);
+  });
+
+  test('optional one-shot progress replies expire at completion but the final callback is independent', async () => {
+    await nativeProfile('claude:model:high', true);
+    settings.nativeGate = true;
+    await mock();
+    await add('builder', ['--profile', 'oneshot']);
+    const launcher = await replyFile();
+    expect((await execute([launcher, '--stdin'], 'Progress only')).code).toBe(0);
+    await writeFile(path.join(root, 'release-native'), '');
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
+    const before = await calls();
+    expect(before.filter(c => c.command === 'resume-async')).toHaveLength(2);
+    expect((await execute([launcher, '--stdin'], 'Late duplicate')).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+  });
+
+  test.each([{ nativeExit: 9 }, { nativeMissingFinal: true }])('native failures are retained and reported once: %j', async failure => {
+    await nativeProfile();
+    Object.assign(settings, failure);
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: failed');
+    expect((await runRecord()).error).toBeDefined();
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+    expect((await calls()).at(-1).input).toContain('One-shot failed');
+    expect((await add('builder', ['--profile', 'oneshot'])).code).not.toBe(0);
+  });
+
+  test('callback failure never restarts native work or retries delivery', async () => {
+    await nativeProfile();
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    await add('builder', ['--profile', 'oneshot']);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('callback: unresolved');
+    expect((await runRecord()).callbackError).toContain('delivery unresolved');
+    expect((await team('export', 'builder')).out).toContain('Final native response');
+    expect((await team('wait-agent', 'builder')).code).toBe(0);
+    expect(await nativeCalls()).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('large final responses remain fully exportable and generate a bounded notification', async () => {
+    await nativeProfile();
+    settings.nativeOutput = 'x'.repeat(70_000);
+    await mock();
+    await add('builder', ['--profile', 'oneshot']);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
+    expect((await team('export', 'builder')).out.trim()).toBe(settings.nativeOutput);
+    expect((await calls()).at(-1).input).toContain('use team export builder');
+  });
+
+  test('native admission rejects routed inheritance before reserving a label', async () => {
+    await nativeProfile('inherit');
+    expect((await add('builder', ['--profile', 'oneshot'])).err).toContain('cannot inherit a Garcon API route');
+    expect((await state()).members).toHaveLength(0);
+    settings.parent.apiProviderId = null;
+    settings.parent.modelEndpointId = null;
+    settings.parent.modelProtocol = null;
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
+    expect((await state()).members[0].spec).toMatchObject({ agent: 'codex', model: 'parent-model', effort: 'xhigh' });
+  });
+
+  test.each(['codex', 'claude', 'pi', 'opencode'])('native %s maps inherited none without forwarding Garcon-only effort', async agent => {
+    await nativeProfile('inherit');
+    Object.assign(settings.parent, { agentId: agent, model: ['pi', 'opencode'].includes(agent) ? 'vendor/model' : 'model',
+      apiProviderId: null, modelEndpointId: null, modelProtocol: null, thinkingMode: 'none' });
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    expect((await state()).members[0].spec.effort).toBe(agent === 'pi' ? 'off' : undefined);
+    const native = (await nativeCalls()).find(c => c.args[0] !== 'mcp');
+    if (agent === 'pi') expect(native.args.slice(native.args.indexOf('--thinking'), native.args.indexOf('--thinking') + 2)).toEqual(['--thinking', 'off']);
+    else expect(native.args.some((arg: string) => /--effort|--variant|model_reasoning_effort/.test(arg))).toBe(false);
+  });
+
+  test.each(['codex', 'claude', 'pi', 'opencode'])('native %s rejects unsupported inherited ultra before reservation', async agent => {
+    await nativeProfile('inherit');
+    Object.assign(settings.parent, { agentId: agent, model: ['pi', 'opencode'].includes(agent) ? 'vendor/model' : 'model',
+      apiProviderId: null, modelEndpointId: null, modelProtocol: null, thinkingMode: 'ultra' });
+    await mock();
+    const result = await add('builder', ['--profile', 'oneshot']);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('effort');
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test.each([
+    ['pi', 'vendor/model', 'xhigh'], ['codex', 'older-model', 'xhigh'],
+    ['codex', 'gpt-6-astra', 'max'], ['codex', 'gpt-6.1-sol', 'max'], ['codex', 'gpt-6.1-terra', 'max'],
+    ['codex', 'gpt-6-sol', 'max'], ['codex', 'gpt-6-luna', 'max'], ['codex', 'gpt-5.6', 'max'],
+    ['codex', 'gpt-5.6-sol', 'max'], ['codex', 'gpt-5.6future', 'xhigh'],
+  ])('inherited max matches Garcon for %s %s', async (agent, model, effort) => {
+    await nativeProfile('inherit');
+    Object.assign(settings.parent, { agentId: agent, model, thinkingMode: 'max',
+      apiProviderId: null, modelEndpointId: null, modelProtocol: null });
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    expect((await state()).members[0].spec.effort).toBe(effort);
+    const native = (await nativeCalls()).find(c => c.args[0] !== 'mcp');
+    if (agent === 'pi') expect(native.args.slice(native.args.indexOf('--thinking'), native.args.indexOf('--thinking') + 2)).toEqual(['--thinking', effort]);
+    else expect(native.args).toContain(`model_reasoning_effort="${effort}"`);
+  });
+
+  test.each(['pi:vendor:model:max', 'codex:older-model:max'])('explicit native max remains unchanged: %s', async spec => {
+    await nativeProfile(spec);
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    expect((await state()).members[0].spec.effort).toBe('max');
+    const native = (await nativeCalls()).find(c => c.args[0] !== 'mcp');
+    if (spec.startsWith('pi')) expect(native.args).toContain('max');
+    else expect(native.args).toContain('model_reasoning_effort="max"');
+  });
+
+  test('explicit OpenCode variants remain unrestricted', async () => {
+    await nativeProfile('opencode:vendor:model:ultra');
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
+    expect((await nativeCalls())[0].args).toContain('ultra');
+  });
+
+  test('Codex skill isolation skips dangling skill symlinks', async () => {
+    await nativeProfile('codex:model:high');
+    const skills = path.join(root, '.agents', 'skills');
+    await mkdir(skills, { recursive: true });
+    await symlink(path.join(root, 'missing-skill'), path.join(skills, 'dangling'));
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    expect((await team('export', 'builder')).out).toBe('Final native response.');
+  });
+
+  test.each(['.agents', '.codex'])('Codex skill isolation skips a %s skill-root symlink to a regular file', async home => {
+    await nativeProfile('codex:model:high');
+    await mkdir(path.join(root, home), { recursive: true });
+    const file = path.join(root, 'not-a-skills-directory');
+    await writeFile(file, 'not a directory');
+    await symlink(file, path.join(root, home, 'skills'));
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    expect((await team('export', 'builder')).out).toBe('Final native response.');
+  });
+
+  test.each(['pi:vendor:model:default', 'opencode:vendor:model:default'])('native %s strips enclosing session environment', async spec => {
+    await nativeProfile(spec);
+    for (const key of ['PI_CODING_AGENT', 'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL', 'PI_CODING_AGENT_SESSION_DIR',
+      'PI_SESSION_FILE', 'PI_SESSION_ID', 'OPENCODE_SESSION_ID', 'OPENCODE_PURE']) env[key] = 'outer-session';
+    env.OPENCODE_CONFIG = '/user/config.json';
+    env.PI_API_KEY = 'native-auth';
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    const native = (await nativeCalls())[0];
+    if (spec.startsWith('pi:')) {
+      for (const key of ['PI_CODING_AGENT', 'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL', 'PI_CODING_AGENT_SESSION_DIR',
+        'PI_SESSION_FILE', 'PI_SESSION_ID']) expect(native.nested[key]).toBeUndefined();
+      expect(native.nested.PI_API_KEY).toBe('native-auth');
+    }
+    else {
+      expect(native.nested.OPENCODE_SESSION_ID).toBeUndefined();
+      expect(native.nested.OPENCODE_PURE).toBeUndefined();
+      expect(native.configPath).toBe('/user/config.json');
+    }
+  });
+
+  test.each(['missing', 'file', 'C:\\project\\repo', '\\\\host\\share\\repo'])('native project admission rejects %s before reservation', async project => {
+    await nativeProfile();
+    if (project === 'file') {
+      settings.parent.projectPath = path.join(root, 'not-directory');
+      await writeFile(settings.parent.projectPath, 'file');
+    } else if (project === 'missing') settings.parent.projectPath = path.join(root, 'missing');
+    else {
+      settings.parent.projectPath = project;
+      await mkdir(path.join(root, project));
+    }
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).err).toContain('one-shot project must be a directory on the launcher host');
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test('worker claims tolerate a brief concurrent run-lock inspection', async () => {
+    await nativeProfile();
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const flock = quote(Bun.which('flock')!);
+    const marker = quote(path.join(root, 'probe-held'));
+    await writeFile(path.join(root, 'bin', 'flock'), `#!/bin/sh
+case " $* " in
+  *" -F "*)
+    for arg do case "$arg" in */.lock) lock="$arg";; esac; done
+    ${flock} "$lock" sh -c ${quote(`touch ${marker}; sleep 0.2`)} &
+    while [ ! -f ${marker} ]; do sleep 0.01; done
+    ;;
+esac
+exec ${flock} "$@"
+`, { mode: 0o700 });
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+  }, 10000);
+
+  test('missing native executables fail without a reservation or launch', async () => {
+    await nativeProfile();
+    await rm(path.join(root, 'bin', 'claude'));
+    env.PATH = path.join(root, 'bin');
+    // Keep only flock available; no real harness on PATH can be invoked by this fixture.
+    await symlink(Bun.which('flock')!, path.join(root, 'bin', 'flock'));
+    expect((await add('builder', ['--profile', 'oneshot'])).err).toContain('native harness not found');
+    expect((await state()).members).toHaveLength(0);
+  });
+
+  test('unsafe run directories fail without a reservation or redirected files', async () => {
+    await nativeProfile();
+    const outside = path.join(root, 'outside-runs');
+    await mkdir(outside);
+    await symlink(outside, path.join(path.dirname(teamDir), 'runs'));
+    expect((await add('builder', ['--profile', 'oneshot'])).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  test('native policy and task share the combined prompt limit before reservation', async () => {
+    await nativeProfile();
+    expect((await execute([path.join(teamDir, 'team'), 'modify-profile', 'oneshot', '--stdin', '--omit-common'],
+      'a'.repeat(48 * 1024))).code).toBe(0);
+    expect((await add('builder', ['--profile', 'oneshot'])).err).toContain('combined prompt exceeds');
+    expect((await state()).members).toHaveLength(0);
+    expect(await stat(path.join(path.dirname(teamDir), 'runs')).then(() => true, () => false)).toBe(false);
+  });
+
+  test('profile mode changes are explicit and preserve running-agent snapshots', async () => {
+    await nativeProfile();
+    await add('builder', ['--profile', 'oneshot']);
+    const saved = await state();
+    expect((await team('modify-profile', 'oneshot', '--persistent', '--spec', 'inherit')).code).toBe(0);
+    expect((await managerConfig()).profiles.get('oneshot')?.['one-shot']).toBe('false');
+    expect(await state()).toEqual(saved);
+    expect((await team('modify-profile', 'oneshot', '--one-shot', '--persistent')).code).not.toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
+  });
+
+  test('a dead one-shot worker is unresolved, never idle or reusable', async () => {
+    await nativeProfile('claude:model:high', true);
+    settings.nativeGate = true;
+    await mock();
+    await add('builder', ['--profile', 'oneshot']);
+    const run = await runRecord();
+    process.kill(-run.pid, 'SIGKILL');
+    const result = await team('wait-agent', 'builder', '--timeout-ms', '5000');
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('outcome unresolved');
+    const member = (await state()).members[0];
+    const dir = path.join(path.dirname(teamDir), 'runs', member.oneShot);
+    expect(result.err).toContain(dir);
+    expect((await team('remove-agent', 'builder')).err).toContain('outcome unresolved');
+    const status = await team('status', 'builder');
+    expect(status.code).not.toBe(0);
+    expect(status.out).toContain(`running; callback: pending; files: ${dir}; unresolved`);
+    expect((await team('export', 'builder')).err).toContain(dir);
+    expect((await execute([await replyFile(), '--stdin'], 'Stale progress')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'unresolved' });
+    const removed = await state();
+    for (const flags of [[], ['--unresolved']]) {
+      expect(await team('remove-agent', 'builder', ...flags)).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
+      expect(await state()).toEqual(removed);
+    }
+    expect((await team('roster')).out).not.toContain('builder');
+    expect((await team('roster', '--all')).out).toContain('builder');
+    expect((await add('builder', ['--profile', 'oneshot'])).err).toContain('labels are permanent');
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
+  });
+
+  test('unresolved removal never disables a live worker', async () => {
+    await nativeProfile();
+    settings.nativeGate = true;
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    const saved = await state();
+    expect((await team('remove-agent', 'builder', '--unresolved')).err).toContain('one-shot agent is busy');
+    expect(await state()).toEqual(saved);
+  });
+
+  test('settled one-shot removal is an idempotent no-op after removal', async () => {
+    await nativeProfile();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    const removed = await state();
+    expect(removed.members[0].retirementReason).toBeUndefined();
+    for (const flags of [[], ['--unresolved']]) {
+      expect(await team('remove-agent', 'builder', ...flags)).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
+      expect(await state()).toEqual(removed);
+    }
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('a response written before worker death remains discoverable and retained after local removal', async () => {
+    await nativeProfile('codex:model:high');
+    settings.nativeFinalGate = true;
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    const member = (await state()).members[0];
+    const dir = path.join(path.dirname(teamDir), 'runs', member.oneShot);
+    const response = path.join(dir, 'response.txt');
+    for (let attempt = 0; attempt < 100 && !await Bun.file(response).exists(); attempt++) await Bun.sleep(10);
+    expect(await readFile(response, 'utf8')).toBe('Final native response.');
+    process.kill((await runRecord()).pid, 'SIGKILL');
+    const waiting = await team('wait-agent', 'builder', '--timeout-ms', '5000');
+    expect(waiting.err).toContain(dir);
+    expect((await team('status', 'builder')).out).toContain(`files: ${dir}; unresolved`);
+    expect((await team('export', 'builder')).err).toContain(dir);
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect(await readFile(response, 'utf8')).toBe('Final native response.');
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
+  });
+
+  test.each([{ nativeBadSession: true }, { nativeIncomplete: true }])('OpenCode validates final-session evidence: %j', async failure => {
+    await nativeProfile('opencode:vendor:model:high');
+    Object.assign(settings, failure);
+    await mock();
+    await add('builder', ['--profile', 'oneshot']);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: failed');
+    expect((await calls()).at(-1).input).toContain('One-shot failed');
+    expect((await team('export', 'builder')).code).not.toBe(0);
+  });
+
+  test('idle waits observe current Garcon activity rather than an old accepted turn', async () => {
+    await add();
+    for (const field of ['busy', 'queued', 'paused']) {
+      settings[field] = true;
+      await mock();
+      expect((await team('wait-agent', 'builder', '--timeout-ms', '0')).err).toContain('timed out');
+      settings[field] = false;
+    }
+    await mock();
+    expect((await team('wait-agent', 'builder')).out).toBe('builder: idle\n');
+    await register();
+    expect((await team('wait-agent', 'existing')).out).toBe('existing: idle\n');
+    settings.busy = true;
+    await mock();
+    const waiting = team('wait-agent', 'builder', '--timeout-ms', '5000');
+    await Bun.sleep(200);
+    expect((await team('describe', 'builder', '--description', 'Still available')).code).toBe(0);
+    settings.busy = false;
+    await mock();
+    expect((await waiting).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'wait')).toHaveLength(0);
+    const before = await calls();
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '-1')).code).not.toBe(0);
+    expect(await calls()).toEqual(before);
+  });
+
+  test('short idle deadlines never start a second observation after expiration', async () => {
+    await add();
+    settings.busy = true;
+    await mock();
+    const before = (await calls()).length;
+    const started = Date.now();
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '50')).err).toContain('timed out');
+    expect(Date.now() - started).toBeLessThan(250);
+    expect((await calls()).slice(before).filter(c => c.command === 'status')).toHaveLength(1);
+  });
+});
+
+async function runtimeFile(runtime: 'controller' | 'executor', startedAt: string) {
+  const file = path.join(configDir, runtime === 'controller' ? 'runtime.json' : 'executor/runtime.json');
+  await mkdir(path.dirname(file), { recursive: true });
+  const descriptor = { schemaVersion: 1, startedAt, pid: 1, instanceId: 'test', baseUrl: 'http://127.0.0.1:1',
+    localCapability: 'garcon_local_' + 'x'.repeat(43),
+    ...(runtime === 'controller' ? { workspaceDir: '/workspace' } : { kind: 'executor-cli' }) };
+  await writeFile(file, JSON.stringify(descriptor), { mode: 0o600 });
+  return file;
+}
+
+describe('setup selection', () => {
+  test.each([
+    [undefined, '2026-11-14T00:00:00Z', 'executor'],
+    ['2026-11-14T00:00:00Z', undefined, 'controller'],
+    ['2026-11-14T00:00:00Z', '2026-11-14T01:00:00Z', 'executor'],
+    ['2026-11-14T01:00:00Z', '2026-11-14T00:00:00Z', 'controller'],
+    ['2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z', 'controller'],
+  ])('auto selects the newest role, controller on ties: %s / %s', async (controller, executor, expected) => {
+    await rm(teamDir, { recursive: true });
+    if (controller) await runtimeFile('controller', controller);
+    if (executor) await runtimeFile('executor', executor);
+    env.GARCON_RUNTIME = '';
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    expect((await state()).runtime).toBe(expected);
+    expect((await calls()).some(c => c.command === 'status' && c.args[3] === 'auto')).toBe(true);
+  });
+
+  test.each(['symlink', 'permissions', 'directory', 'oversized', 'schema', 'kind', 'timestamp', 'null'])('auto refuses an invalid older sibling: %s', async kind => {
+    await rm(teamDir, { recursive: true });
+    const file = await runtimeFile('controller', '2026-11-14T00:00:00Z');
+    await runtimeFile('executor', '2026-11-14T01:00:00Z');
+    if (kind === 'permissions') await chmod(file, 0o644);
+    else if (kind === 'symlink') {
+      const target = path.join(root, 'other-runtime.json');
+      await copyFile(file, target);
+      await rm(file);
+      await symlink(target, file);
+    } else if (kind === 'directory') {
+      await rm(file);
+      await mkdir(file);
+    } else if (kind === 'oversized') await writeFile(file, ' '.repeat(16_385));
+    else {
+      const descriptor = JSON.parse(await readFile(file, 'utf8'));
+      if (kind === 'schema') descriptor.schemaVersion = 2;
+      if (kind === 'kind') descriptor.kind = 'executor-cli';
+      if (kind === 'timestamp') descriptor.startedAt = 0;
+      await writeFile(file, JSON.stringify(kind === 'null' ? null : descriptor));
+    }
+    const result = await init(leadId, ['--garcon-path', path.join(root, 'repo'), '--runtime', 'auto']);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain(file);
+    if (kind === 'permissions') expect((await stat(file)).mode & 0o777).toBe(0o644);
+  });
+
+  test('blank explicit selectors fail before writes; empty environment config defaults to HOME', async () => {
+    const fresh = path.join(root, 'uninitialized');
+    for (const flag of ['--config-dir', '--runtime', '--garcon-path']) {
+      for (const blank of ['', ' ']) expect((await execute([process.execPath, setup, leadId, '--config-dir', fresh, flag, blank])).code).not.toBe(0);
+    }
+    for (const forbidden of [fresh, path.join(root, 'garcon-manager'), path.join(root, ' ')]) {
+      expect(await stat(forbidden).then(() => true, () => false)).toBe(false);
+    }
+    env.HOME = root;
+    env.GARCON_CONFIG_DIR = '';
+    expect((await execute([process.execPath, setup, leadId, '--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    expect((await stat(path.join(root, '.garcon', 'garcon-manager', leadId, 'state.json'))).isFile()).toBe(true);
+    env.GARCON_CONFIG_DIR = ' ';
+    expect((await execute([process.execPath, setup, leadId])).code).not.toBe(0);
+    expect(await stat(path.join(root, ' ')).then(() => true, () => false)).toBe(false);
+    env.GARCON_RUNTIME = ' ';
+    expect((await init()).code).not.toBe(0);
+  });
+});
