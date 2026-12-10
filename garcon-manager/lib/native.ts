@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { homedir } from 'node:os';
+import { createReadStream } from 'node:fs';
 import { open, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import type { Spec } from './config.ts';
 
 // Native invocation and isolation follow garcon-amp/assets/role-launcher.sh.
@@ -49,8 +51,25 @@ async function disabledSkills(cwd: string): Promise<string> {
 export interface NativeRequest {
   spec: Spec;
   binary: string;
+  projectPath: string;
   policy: string;
   prompt: string;
+}
+
+export async function resolveNativeBinary(agent: string): Promise<string> {
+  let executable = agent;
+  if (agent === 'antigravity') {
+    executable = process.env.GARCON_ANTIGRAVITY_BINARY || 'agy';
+    if (!process.env.GARCON_ANTIGRAVITY_BINARY) {
+      const router = Bun.which('ccp');
+      const wrapper = router && Bun.which(path.join(path.dirname(router), 'agy'));
+      // Prefer an installed transparent launcher even when a raw agy shadows it on PATH.
+      if (router && wrapper && await realpath(router) === await realpath(wrapper)) return wrapper;
+    }
+  }
+  const binary = Bun.which(executable);
+  if (!binary) throw new Error(`native harness not found on launcher host: ${executable}`);
+  return binary;
 }
 
 export async function runNative(dir: string, request: NativeRequest): Promise<string> {
@@ -156,6 +175,34 @@ export async function runNative(dir: string, request: NativeRequest): Promise<st
       || !Number.isFinite(final.info.time?.completed) || !Array.isArray(final.parts)) throw new Error('OpenCode did not complete its final response');
     result = final.parts.filter((p: any) => p?.type === 'text' && p.synthetic !== true && p.ignored !== true && typeof p.text === 'string')
       .map((p: any) => p.text).join('\n');
+  } else if (spec.agent === 'antigravity') {
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    // With stream input both raw agy and the profile wrapper accept --print= without a prompt in argv.
+    const stdin = path.join(dir, 'input.jsonl');
+    await writeFile(stdin, JSON.stringify({ event: 'user', message: { content: request.policy + '\n\n' + request.prompt } }) + '\n',
+      { mode: 0o600, flag: 'wx' });
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
+      '--add-dir', request.projectPath];
+    if (spec.model !== 'default') args.push(`--model=${spec.model}`);
+    if (spec.effort) args.push('--effort', spec.effort);
+    await execute([...args, '--print='], output, stdin);
+    let final: string | undefined;
+    const invalidStream = `invalid Antigravity print stream; inspect ${output}`;
+    for await (const line of createInterface({ input: createReadStream(output), crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      let event;
+      try { event = JSON.parse(line); } catch { throw new Error(invalidStream); }
+      if (final !== undefined || typeof event?.event !== 'string') throw new Error(invalidStream);
+      if (event.event !== 'result') continue;
+      const turn = event.result;
+      if (turn?.denied_actions !== undefined && (!Array.isArray(turn.denied_actions) || turn.denied_actions.length)) {
+        throw new Error(`Antigravity reported denied actions; inspect ${output} and the profile's tool permissions`);
+      }
+      if (turn?.status !== 'SUCCESS' || turn.finished_reason !== undefined || turn.error || turn.num_turns !== 1
+        || typeof turn.response !== 'string') throw new Error(`Antigravity did not complete a model turn; inspect ${output}`);
+      final = turn.response;
+    }
+    result = final ?? '';
   } else throw new Error(`unsupported one-shot harness: ${spec.agent}`);
   if (!result.trim()) throw new Error(`${spec.agent} completed without a final response`);
   await writeFile(response, result, { mode: 0o600 });

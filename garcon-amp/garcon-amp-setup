@@ -95,10 +95,15 @@ Role options:
 Agent specs:
   codex:<model>:<effort>
   claude:<model>:<effort>
+  agy:<model>:<effort>    Antigravity via agy --print on PATH (native or profile wrapper)
   pi:<provider>:<model>:<effort>
   opencode:<provider>:<model>:<variant>
 
 Use default as the effort or variant to omit the native level flag.
+For agy, use a model and effort (agy:gemini-3.8-flash:low), or use :default
+to leave effort to the CLI. A profile wrapper must forward --agent, --settings
+and stream-json print I/O. Put it first on PATH for setup and launcher calls.
+No interactive login or resume is attempted.
 
 Bundled defaults (defaults.conf):
   oracle=${bundledRoleDefaults.oracle}
@@ -1399,6 +1404,8 @@ const transcriptQueryPath = path.join(skillPath, 'transcript-query');
 const transcriptXmlPath = path.join(skillPath, 'lib', 'transcript-xml.ts');
 await requireBundledFile(transcriptQueryPath, 'transcript query tool', { executable: true });
 await requireBundledFile(transcriptXmlPath, 'transcript query library');
+const agyPrintPath = path.join(skillPath, 'lib', 'agy-print.ts');
+await requireBundledFile(agyPrintPath, 'Antigravity print adapter');
 const template = await readBundledFile(
   path.join(skillPath, 'assets', 'role-launcher.sh'),
   'launcher template',
@@ -1438,6 +1445,7 @@ const generatedRoles = roles.map((role) => {
       : shellQuote(garconCliPath),
     __TRANSCRIPT_QUERY_PATH__: transcriptQueryPath,
     __TRANSCRIPT_XML_PATH__: transcriptXmlPath,
+    __AGY_PRINT_PATH__: agyPrintPath,
     __STATE_PATH__: statePath,
     __SANDBOX_PATH__: sandboxPath,
     __ROLE_TITLE__: role.title,

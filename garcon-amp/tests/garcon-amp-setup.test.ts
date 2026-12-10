@@ -95,7 +95,7 @@ function userDefaultsWithSandbox(sandboxPath: string) {
   ].join('\n');
 }
 
-const agentNames = ['codex', 'claude', 'pi', 'opencode'] as const;
+const agentNames = ['codex', 'claude', 'agy', 'pi', 'opencode'] as const;
 const commandNames = [
   'bash', 'cat', 'chmod', 'env', 'flock', 'git', 'grep', 'ln', 'mktemp', 'mv', 'ps', 'rm', 'setsid', 'sleep', 'tail', 'wc',
 ] as const;
@@ -135,6 +135,7 @@ const defaultRoleAgents = {
   Reporter: parseAgentSpec(defaultRoleSpecs.Reporter).agent,
 } as const;
 const mockAgentOutcomes = {
+  agy: { response: 'agy-result\n', failureMode: 'agy-fail', failureExitCode: 1 },
   codex: { response: 'codex-result\n', failureMode: 'codex-fail', failureExitCode: 7 },
   claude: { response: 'claude-result\n', failureMode: 'claude-fail', failureExitCode: 8 },
   pi: { response: 'pi-result\n', failureMode: 'pi-fail', failureExitCode: 9 },
@@ -442,8 +443,9 @@ if (driver === 'opencode' && args[0] === 'export') {
   process.exit(0);
 }
 
-const prompt = await new Response(Bun.stdin.stream()).text();
+let prompt = await new Response(Bun.stdin.stream()).text();
 let systemPrompt = null;
+let agyTools;
 if (driver === 'codex') {
   for (let index = 0; index < args.length; index++) {
     const value = args[index] === '-c' ? args[index + 1] : undefined;
@@ -457,6 +459,18 @@ if (driver === 'codex') {
   if (systemPromptFileIndex !== -1) {
     systemPrompt = await Bun.file(args[systemPromptFileIndex + 1]).text();
   }
+} else if (driver === 'agy') {
+  const frames = prompt.trimEnd().split('\\n');
+  const frame = JSON.parse(frames[0]);
+  if (frames.length !== 1 || frame.event !== 'user' || typeof frame.message.content !== 'string') process.exit(92);
+  prompt = frame.message.content;
+  const name = args[args.indexOf('--agent') + 1];
+  const agent = await Bun.file(path.join('.agents', 'agents', name + '.md')).text();
+  const match = agent.match(/^---\\n([\\s\\S]*?)\\n---\\n\\n([\\s\\S]*)$/);
+  const frontmatter = Bun.YAML.parse(match[1]);
+  if (frontmatter.name !== name || frontmatter.mainAgent !== true || frontmatter.subagent !== false) process.exit(93);
+  agyTools = frontmatter.tools;
+  systemPrompt = match[2];
 } else if (driver === 'pi') {
   const promptParts = [];
   for (let index = 0; index < args.length; index++) {
@@ -487,9 +501,11 @@ await appendFile(process.env.GARCON_AMP_TEST_LOG, JSON.stringify({
   args,
   prompt,
   systemPrompt,
+  agyTools,
   cwd: process.cwd(),
   env: {
     specialistDepth: process.env.GARCON_AMP_SPECIALIST_DEPTH ?? null,
+    agyDisableAutoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
     anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL ?? null,
     anthropicTest: process.env.ANTHROPIC_TEST_SECRET ?? null,
     claudeCode: process.env.CLAUDECODE ?? null,
@@ -613,6 +629,17 @@ if (driver === 'claude') {
   }
   console.log(responseOverride ?? 'claude-result');
   process.exit(0);
+}
+
+if (driver === 'agy') {
+  console.log(JSON.stringify({event: 'step_update', step_update: {text_delta: 'not final output'}}));
+  if (mode === 'agy-missing') process.exit(0);
+  const result = {event: 'result', result: {status: mode === 'agy-fail' ? 'ERROR' : 'SUCCESS',
+    response: responseOverride ?? 'agy-result'}};
+  console.log(JSON.stringify(result));
+  if (mode === 'agy-malformed') console.log('not-json');
+  if (mode === 'agy-duplicate') console.log(JSON.stringify(result));
+  process.exit(mode === 'agy-nonzero' ? 8 : 0);
 }
 
 if (driver === 'pi') {
@@ -3483,6 +3510,7 @@ ${marker}
 
   test('accepts Reporter specifications for every supported adapter', async () => {
     for (const spec of [
+      'agy:model:high',
       'codex:model:high',
       'claude:model:high',
       'pi:provider:model:high',
@@ -3720,6 +3748,7 @@ ${marker}
 
   test('restricts Finder to each adapter\'s retrieval-only profile', async () => {
     const adapters = [
+      { driver: 'agy', spec: 'agy:model:low' },
       { driver: 'codex', spec: 'codex:finder-codex:low' },
       { driver: 'claude', spec: 'claude:finder-claude:low' },
       { driver: 'pi', spec: 'pi:finder-provider:finder-pi:low' },
@@ -3743,6 +3772,10 @@ ${marker}
       expect(call.prompt).not.toContain('# Finder');
 
       switch (adapter.driver) {
+        case 'agy':
+          expect(call.agyTools).toEqual(['read_file', 'list_dir', 'grep_search', 'find_by_name']);
+          expect(JSON.parse(argumentValue(call.args, '--settings')).permissions.allow).toEqual(['read_file(*)']);
+          break;
         case 'codex':
           expect(argumentValue(call.args, '--sandbox')).toBe('read-only');
           break;
@@ -4335,6 +4368,7 @@ await Bun.write(file, JSON.stringify(state));
     const adapters = [
       { driver: 'codex', spec: 'codex:reporter-codex:high', response: 'codex-result\n' },
       { driver: 'claude', spec: 'claude:reporter-claude:high', response: 'claude-result\n' },
+      { driver: 'agy', spec: 'agy:model:high', response: 'agy-result\n' },
       { driver: 'pi', spec: 'pi:reporter-provider:reporter-pi:high', response: 'pi-result\n' },
       {
         driver: 'opencode',
@@ -4405,6 +4439,10 @@ await Bun.write(file, JSON.stringify(state));
         expect(argumentValue(call.args, '--append-system-prompt-file')).toBe(
           path.join(skillPath, 'prompts', 'REPORTER.md'),
         );
+      } else if (adapter.driver === 'agy') {
+        expect(call.agyTools).toEqual(expect.arrayContaining(['run_command', 'read_file', 'write_file']));
+        expect(call.agyTools).not.toContain('invoke_subagent');
+        expect(JSON.parse(argumentValue(call.args, '--settings')).permissions.allow).toContain('command(*)');
       } else if (adapter.driver === 'pi') {
         expect(argumentValue(call.args, '--provider')).toBe('reporter-provider');
         expect(argumentValue(call.args, '--model')).toBe('reporter-pi');
@@ -4984,6 +5022,7 @@ await Bun.write(file, JSON.stringify(state));
     const adapters = [
       { driver: 'codex', spec: 'codex:review-codex:high' },
       { driver: 'claude', spec: 'claude:review-claude:high' },
+      { driver: 'agy', spec: 'agy:model:high' },
       { driver: 'pi', spec: 'pi:review-provider:review-pi:high' },
       { driver: 'opencode', spec: 'opencode:review-provider:review-opencode:high' },
     ] as const;
@@ -5019,7 +5058,7 @@ await Bun.write(file, JSON.stringify(state));
         expect(argumentValue(call.args, '--append-system-prompt')).toStartWith(
           `${call.cwd}/.oracle.policy.`,
         );
-      } else {
+      } else if (adapter.driver === 'opencode') {
         const config = JSON.parse(call.env.openCodeConfig);
         expect(config.agent[argumentValue(call.args, '--agent')].prompt).toBe(expectedPolicy);
         expect((await exportCalls()).at(-1).openCodeConfig).toBe(call.env.openCodeConfig);
@@ -8101,6 +8140,7 @@ fi' DEBUG
 
   test('runs consecutive blocking and detached consultations fresh through every adapter', async () => {
     const configurations = [
+      { agent: 'agy', spec: 'agy:model:high' },
       { agent: 'codex', spec: 'codex:model:high' },
       { agent: 'claude', spec: 'claude:opus:high' },
       { agent: 'pi', spec: 'pi:provider:model:high' },
@@ -8131,6 +8171,14 @@ fi' DEBUG
       expect(agentCalls.every((call) => policyPrompt(call).includes('# Oracle'))).toBe(true);
 
       switch (configuration.agent) {
+        case 'agy':
+          for (const call of agentCalls) {
+            expect(call.args).not.toContain('--conversation');
+            expect(call.args).not.toContain('--continue');
+            expect(call.env.specialistDepth).toBe('1');
+            expect(call.env.agyDisableAutoUpdate).toBe('true');
+          }
+          break;
         case 'codex':
           expect(agentCalls.every((call) => call.args.includes('--skip-git-repo-check'))).toBe(true);
           expect(agentCalls.every((call) => call.args.includes('--ephemeral'))).toBe(true);
@@ -8157,6 +8205,47 @@ fi' DEBUG
       }
     }
   }, 15_000);
+
+  test('isolates simultaneous agy print reviewers and sends one literal multiline turn to each', async () => {
+    const { chatId, statePath } = newChatId();
+    expect((await setup(chatId)).exitCode).toBe(0);
+    const prompt = 'Quoted "request"\n/command\n$(not executed)\n';
+    const result = await run([
+      path.join(statePath, 'oracle'), '--review', '--spec', 'agy:first:default', '--spec', 'agy:second:high', '--stdin',
+    ], { stdin: prompt, env: { GARCON_AMP_TEST_EXPECTED_CONCURRENCY: '2' } });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.match(/agy-result/g)).toHaveLength(2);
+    const reviewers = await calls();
+    expect(reviewers).toHaveLength(2);
+    expect(new Set(reviewers.map(call => argumentValue(call.args, '--agent'))).size).toBe(2);
+    for (const call of reviewers) {
+      expect(call.prompt).toContain(prompt);
+      expect(call.args.join(' ')).not.toContain('not executed');
+      expect(call.args).toContain('--print=');
+      expect(call.args).toContain('--disable-slash-commands');
+      expect(argumentValue(call.args, '--input-format')).toBe('stream-json');
+      expect(argumentValue(call.args, '--output-format')).toBe('stream-json');
+      if (argumentValue(call.args, '--model') === 'first') expect(call.args).not.toContain('--effort');
+      else expect(argumentValue(call.args, '--effort')).toBe('high');
+      expect(call.systemPrompt).toContain('# Completed-diff review protocol');
+      expect(await pathExists(call.cwd)).toBe(false);
+    }
+  });
+
+  test('never publishes agy progress or an unverified final response', async () => {
+    const { chatId, statePath } = newChatId();
+    expect((await setup(chatId, ['--finder', 'agy:model:default'])).exitCode).toBe(0);
+    for (const failure of ['malformed', 'duplicate', 'missing', 'whitespace', 'fail', 'nonzero']) {
+      const result = await run([path.join(statePath, 'finder'), 'Read the source.'], {
+        env: { GARCON_AMP_TEST_MODE: 'agy-' + failure },
+      });
+      expect(result.exitCode).toBe(failure === 'nonzero' ? 8 : 1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('agy:');
+    }
+    expect((await rowCalls()).some(row => row.title.includes(' response'))).toBe(false);
+    await assertNoTemporaryFiles(statePath);
+  });
 
   test('handles Codex fallback, failure, and response parsing without session identity', async () => {
     const fallback = newChatId();
@@ -8524,9 +8613,10 @@ fi' DEBUG
     await assertNoOpenCodeExportFiles((await installation(statePath)).sandboxPath);
   });
 
-  test('keeps Oracle semantics unchanged across all four adapters', async () => {
+  test('keeps Oracle semantics unchanged across adapters', async () => {
     const { chatId, statePath } = newChatId();
     const specs = [
+      'agy:model:default',
       'codex:model:default',
       'claude:model:default',
       'pi:provider:model:default',
@@ -8546,9 +8636,10 @@ fi' DEBUG
     }
   });
 
-  test('keeps Librarian semantics unchanged across all four adapters', async () => {
+  test('keeps Librarian semantics unchanged across adapters', async () => {
     const { chatId, statePath } = newChatId();
     const specs = [
+      'agy:model:default',
       'codex:model:default',
       'claude:model:default',
       'pi:provider:model:default',

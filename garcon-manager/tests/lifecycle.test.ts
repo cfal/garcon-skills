@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import path from 'node:path';
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { parseConfig } from '../lib/config.ts';
 
 const sourceSkill = path.resolve(import.meta.dir, '..');
@@ -29,7 +29,11 @@ async function add(label = 'builder', args: string[] = [], input = 'Implement on
   return execute([path.join(teamDir, 'add-agent'), label, '--description', 'Own module and tests', '--stdin', ...args], input);
 }
 async function register(id = '1794685278640003', description = 'Own existing work', label = 'existing', args = ['--disable-reply']) {
-  return execute([path.join(teamDir, 'recover-agent'), label, '--from', id, '--description', description, ...args]);
+  return execute([path.join(teamDir, 'add-existing'), label, '--from', id, '--description', description, ...args]);
+}
+async function fork(label = 'branch', args = ['--from', '1794685278640003'], input?: string) {
+  return execute([path.join(teamDir, 'fork-agent'), label, '--description', 'Own the independent review',
+    ...args, ...(input === undefined ? [] : ['--stdin'])], input);
 }
 async function state() { return JSON.parse(await readFile(path.join(teamDir, 'state.json'), 'utf8')); }
 async function managerConfig() { return parseConfig(await readFile(path.join(teamDir, 'garcon-manager.conf'), 'utf8')); }
@@ -93,6 +97,20 @@ afterEach(async () => {
 });
 
 describe('chat-scoped lifecycle', () => {
+  test.each(['explicit', 'inherited', 'default'])('persistent Antigravity %s uses Garcon, not a launcher-host binary', async selection => {
+    Object.assign(settings.parent, { agentId: 'antigravity', model: selection === 'default' ? '' : 'gemini-3.1-pro-high',
+      apiProviderId: null, modelEndpointId: null, modelProtocol: null, thinkingMode: 'none' });
+    env.GARCON_ANTIGRAVITY_BINARY = path.join(root, 'missing-binary');
+    await mock();
+    if (selection === 'explicit') expect((await team('modify-profile', 'default', '--spec', 'agy:gemini-3.1-pro-low:default')).code).toBe(0);
+    expect((await add()).code).toBe(0);
+    const model = selection === 'default' ? 'default' : selection === 'explicit' ? 'gemini-3.1-pro-low' : settings.parent.model;
+    expect((await state()).members[0].spec).toEqual({ agent: 'antigravity', model });
+    const { args } = (await calls()).find(c => c.command === 'start-async');
+    expect(args.slice(args.indexOf('--agent'), args.indexOf('--agent') + 4)).toEqual(['--agent', 'antigravity', '--model', model]);
+    expect(args).not.toContain('--reasoning-effort');
+  });
+
   test('setup prints a complete packet, preserves private state, and regenerates launchers', async () => {
     const result = await init();
     expect(result.out).toContain('GARCON-MANAGER INSTRUCTIONS BEGIN');
@@ -100,7 +118,7 @@ describe('chat-scoped lifecycle', () => {
     expect((await stat(teamDir)).mode & 0o777).toBe(0o700);
     expect((await stat(path.join(teamDir, 'state.json'))).mode & 0o777).toBe(0o600);
     expect((await stat(path.join(teamDir, 'team'))).mode & 0o777).toBe(0o700);
-    for (const launcher of ['add-agent', 'recover-agent', 'remove-agent']) {
+    for (const launcher of ['add-agent', 'add-existing', 'fork-agent', 'remove-agent']) {
       expect((await stat(path.join(teamDir, launcher))).mode & 0o777).toBe(0o700);
       expect(result.out).toContain(`${launcher}: ${path.join(teamDir, launcher)}`);
     }
@@ -109,17 +127,18 @@ describe('chat-scoped lifecycle', () => {
     expect((await init(leadId, ['--runtime', 'controller'])).code).not.toBe(0);
   });
 
-  test('setup removes the obsolete launcher without changing roster state', async () => {
+  test('setup removes obsolete launchers without changing roster state', async () => {
     await add();
     const saved = await state();
-    const legacy = path.join(teamDir, 'add-headcount');
-    await writeFile(legacy, 'obsolete launcher');
+    const legacy = ['add-headcount', 'recover-agent'].map(file => path.join(teamDir, file));
+    for (const file of legacy) await writeFile(file, 'obsolete launcher');
     expect((await init()).code).toBe(0);
-    expect(await stat(legacy).then(() => true, () => false)).toBe(false);
+    for (const file of legacy) expect(await stat(file).then(() => true, () => false)).toBe(false);
+    expect((await team('recover-agent', 'old', '--from', '1794685278640003', '--description', 'Old command')).code).not.toBe(0);
     expect(await state()).toEqual(saved);
   });
 
-  test('registering a busy existing chat only adds a local roster record', async () => {
+  test('registering a busy cross-executor chat sets its parent without launching or messaging', async () => {
     settings.busy = true;
     settings.memberChat = { model: null, projectPath: '/different/project', executorId: 'another-executor' };
     await mock();
@@ -136,9 +155,13 @@ describe('chat-scoped lifecycle', () => {
       expect(member[key]).toBeUndefined();
     }
     const requests = (await calls()).slice(before);
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(2);
     expect(requests[0].args).toEqual(['--config-dir', configDir, '--runtime', 'executor',
       'status', member.chatId, '--messages', '0', '--json']);
+    expect(requests[1].args).toEqual(['--config-dir', configDir, '--runtime', 'executor',
+      'set-parent', member.chatId, leadId, '--json']);
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId])
+      .toEqual({ chatId: leadId, relation: 'delegation' });
     expect((await team('roster')).out).toContain('\t(existing)\tOwn existing work');
     expect((await init()).code).not.toBe(0);
     expect((await team('describe', member.label, '--description', 'Own follow-up')).code).toBe(0);
@@ -148,7 +171,146 @@ describe('chat-scoped lifecycle', () => {
     expect((await execute([path.join(teamDir, 'remove-agent'), member.label])).code).toBe(0);
     expect(JSON.parse((await team('roster', '--json')).out).members).toHaveLength(0);
     expect((await team('roster', '--all')).out).toContain('\tremoved\t');
-    expect((await calls()).slice(before).every(call => call.command === 'status' || call.command === '--version')).toBe(true);
+    expect((await calls()).slice(before + 2).every(call => call.command === 'status' || call.command === '--version')).toBe(true);
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId].chatId).toBe(leadId);
+  });
+
+  test.each([null, { chatId: leadId, relation: 'delegation' }, { chatId: '1794685278640009', relation: 'delegation' }])
+  ('registration sets or replaces delegation parent %j before saving membership', async previous => {
+    settings.existingParent = previous;
+    await mock();
+    const before = await state();
+    expect((await register()).code).toBe(0);
+    expect(JSON.parse(await readFile(path.join(root, 'set-parent-state.json'), 'utf8'))).toEqual(before);
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))['1794685278640003'])
+      .toEqual({ chatId: leadId, relation: 'delegation' });
+    expect((await state()).members[0]).toMatchObject({ label: 'existing', status: 'active' });
+  });
+
+  test.each([['fork', true], ['fork', false], ['handoff', true], ['handoff', false]] as const)
+  ('registration and restoration preserve %s lineage with replies=%s', async (kind, replies) => {
+    settings.lineage = { sourceChatId: leadId, kind, transcriptViewId: 'source-view', ordinal: 7 };
+    settings.existingParent = { chatId: '1794685278640009', relation: 'delegation' };
+    settings.catalogChats = [{ chatId: '1794685278640003', parentChatId: '1794685278640009',
+      lineage: settings.lineage, tags: [] }];
+    await mock();
+    const result = await register(undefined, undefined, 'existing', replies ? [] : ['--disable-reply']);
+    expect(result.code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', chatId: '1794685278640003' });
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(replies ? 1 : 0);
+    expect((await team('remove-agent', 'existing')).code).toBe(0);
+    const discovered = await team('discover', '--json');
+    expect(discovered.code).toBe(0);
+    expect(JSON.parse(discovered.out).chats[0]).toMatchObject({
+      chatId: '1794685278640003', lineage: settings.lineage, rosterStatus: 'removed', labels: ['existing'],
+    });
+    expect((await register(undefined, 'Restored work', 'existing', replies ? [] : ['--disable-reply'])).code).toBe(0);
+    expect((await state()).members).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(2);
+    expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
+  });
+
+  test.each(['CHAT_PARENT_CYCLE', 'PARENT_CHAT_NOT_FOUND', 'CHAT_PARENT_SAVE_FAILED'])
+  ('registration surfaces %s and never proceeds to onboarding', async error => {
+    settings.parentError = error;
+    await mock();
+    const before = await state();
+    const result = await register(undefined, undefined, 'existing', []);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain(error);
+    expect(await state()).toEqual(before);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(1);
+    expect((await calls()).filter(c => ['start-async', 'resume-async'].includes(c.command))).toHaveLength(0);
+  });
+
+  test.each([
+    { parentOutput: 'lost response' }, { parentOutput: '', parentExit: 0 },
+    { parentResponse: { success: false } }, { parentResponse: { chatId: leadId } },
+    { parentResponse: { parentChatId: null } }, { parentResponse: { parentChatId: '1794685278640009' } },
+    { parentOutput: JSON.stringify({ success: true, chatId: '1794685278640003', changed: true }), parentExit: 0 },
+    { parentResponse: { parentChat: null } }, { parentResponse: { changed: 'yes' } },
+    { parentResponse: { parentChat: { chatId: '1794685278640009', relation: 'delegation' } } },
+    { parentResponse: { parentChat: { chatId: leadId, relation: 'fork' } } }, { parentExit: 3 },
+    { schemaVersion: 1, parentResponse: { parentChat: null } },
+    { schemaVersion: 1, parentResponse: { parentChat: { chatId: '1794685278640009', relation: 'delegation' } } },
+    { schemaVersion: 1, parentResponse: { parentChat: { chatId: leadId, relation: 'fork' } } },
+  ])('unconfirmed parent updates do not reserve or onboard: %j', async failure => {
+    Object.assign(settings, failure);
+    await mock();
+    const before = await state();
+    const result = await register(undefined, undefined, 'existing', []);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('delegation parent not confirmed');
+    expect(result.err).toContain('Inspect the chat parent');
+    expect(await state()).toEqual(before);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))['1794685278640003'].chatId).toBe(leadId);
+  });
+
+  test('retrying an unconfirmed parent setter registers once without duplicate onboarding', async () => {
+    settings.parentOutput = 'lost response';
+    await mock();
+    expect((await register(undefined, undefined, 'existing', [])).code).not.toBe(0);
+    expect((await state()).members).toHaveLength(0);
+    const replies = path.join(path.dirname(teamDir), 'replies');
+    const [token] = await readdir(replies);
+    expect((await execute([path.join(replies, token, 'reply'), '--stdin'], 'Unregistered report')).code).not.toBe(0);
+    delete settings.parentOutput;
+    await mock();
+    expect((await register(undefined, undefined, 'existing', [])).code).toBe(0);
+    expect((await state()).members).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(2);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('a local save failure reports confirmed parentage without onboarding or rollback', async () => {
+    settings.parentBlockSave = true;
+    await mock();
+    const before = await state();
+    try {
+      const result = await register(undefined, undefined, 'existing', []);
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain('delegation parent set, but local registration could not be saved');
+      expect(result.err).toContain('no prompt sent');
+      expect(result.out).not.toContain('Registered');
+      expect(JSON.parse(await readFile(path.join(teamDir, 'state.json.before-set-parent'), 'utf8'))).toEqual(before);
+      expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))['1794685278640003'].chatId).toBe(leadId);
+      expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(1);
+      expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
+    } finally {
+      await rm(path.join(teamDir, 'state.json'), { recursive: true, force: true });
+      await rename(path.join(teamDir, 'state.json.before-set-parent'), path.join(teamDir, 'state.json'));
+    }
+  });
+
+  test('reply-launcher preparation fails before any parent update', async () => {
+    const outside = path.join(root, 'outside');
+    await mkdir(outside);
+    await symlink(outside, path.join(path.dirname(teamDir), 'replies'));
+    const before = await state();
+    expect((await register(undefined, undefined, 'existing', [])).code).not.toBe(0);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(0);
+    expect(await state()).toEqual(before);
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  test('restoration replaces another manager and parent failures preserve the removed record', async () => {
+    expect((await register()).code).toBe(0);
+    expect((await team('remove-agent', 'existing')).code).toBe(0);
+    const removed = await state();
+    await writeFile(path.join(root, 'parents.json'), JSON.stringify({
+      '1794685278640003': { chatId: '1794685278640009', relation: 'delegation' },
+    }));
+    settings.parentError = 'CHAT_PARENT_SAVE_FAILED';
+    await mock();
+    expect((await register(undefined, 'Resume work')).code).not.toBe(0);
+    expect(await state()).toEqual(removed);
+    delete settings.parentError;
+    await mock();
+    expect((await register(undefined, 'Resume work')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ label: 'existing', status: 'active', description: 'Resume work' });
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))['1794685278640003'].chatId).toBe(leadId);
   });
 
   test('registration rejects duplicate chats and restores removed entries without losing history', async () => {
@@ -183,8 +345,8 @@ describe('chat-scoped lifecycle', () => {
     const before = await calls();
     for (const id of ['not-a-chat', '123', leadId]) expect((await register(id)).code).not.toBe(0);
     for (const description of ['', ' ', 'a\nb', 'a'.repeat(241)]) expect((await register(undefined, description)).code).not.toBe(0);
-    expect((await team('recover-agent', '1794685278640003')).code).not.toBe(0);
-    expect((await team('recover-agent', '1794685278640003', '--description', 'Work', '--profile', 'default')).code).not.toBe(0);
+    expect((await team('add-existing', '1794685278640003')).code).not.toBe(0);
+    expect((await team('add-existing', '1794685278640003', '--description', 'Work', '--profile', 'default')).code).not.toBe(0);
     expect((await state()).members).toHaveLength(0);
     expect(await calls()).toEqual(before);
   });
@@ -722,6 +884,86 @@ describe('chat-scoped lifecycle', () => {
     expect((await state()).members[1].status).toBe('pending');
   });
 
+  test('schema v2 starts and messages retain accepted handles', async () => {
+    settings.schemaVersion = 2;
+    await mock();
+    expect((await add()).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', initialTurnId: 'turn-accepted' });
+    expect((await message()).code).toBe(0);
+    expect((await state()).members[0].lastTurnId).toBe('message-turn');
+    expect((await execute([await replyFile(), '--stdin'], 'Review complete.')).code).toBe(0);
+    expect((await deliveries()).every(record => record.status === 'accepted')).toBe(true);
+  });
+
+  test('legacy schema v1 still supports starts, messages, import, recovery, and discovery', async () => {
+    settings.schemaVersion = 1;
+    await mock();
+    expect((await add()).code).toBe(0);
+    expect((await message()).code).toBe(0);
+    expect((await register()).code).toBe(0);
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    const discovered = await team('discover', '--json');
+    expect(discovered.code).toBe(0);
+    expect(JSON.parse(discovered.out).chats[0]).toMatchObject({
+      chatId: '1794685278640001', lineage: null, rosterStatus: 'removed', labels: ['builder'],
+    });
+    settings.mode = 'lost';
+    await mock();
+    expect((await add('pending')).code).not.toBe(0);
+    const file = path.join(root, 'child.json');
+    const child = JSON.parse(await readFile(file, 'utf8'));
+    child.chatId = '1794685278640004';
+    await writeFile(file, JSON.stringify(child));
+    expect((await team('recover', 'pending')).code).toBe(0);
+    expect((await state()).members[2]).toMatchObject({ status: 'active', chatId: child.chatId });
+  });
+
+  test('schema v2 recovery preserves the existing child without relaunching', async () => {
+    settings.schemaVersion = 2;
+    settings.mode = 'lost';
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await team('recover', 'builder')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', chatId: '1794685278640001' });
+    expect((await calls()).filter(call => call.command === 'start-async')).toHaveLength(1);
+  });
+
+  test.each([
+    { wrongParent: true },
+    { lineage: { kind: 'fork', sourceChatId: leadId } },
+    { lineage: { kind: 'handoff', sourceChatId: leadId } },
+    { omitStartLineage: true },
+    { schemaVersion: 3 },
+  ])('schema v2 start still rejects mismatched or unknown identity %#', async overrides => {
+    Object.assign(settings, { schemaVersion: 2 }, overrides);
+    await mock();
+    expect((await add()).code).not.toBe(0);
+    expect((await state()).members[0].status).toBe('pending');
+  });
+
+  test.each([undefined, { kind: 'fork', sourceChatId: leadId }, { kind: 'handoff', sourceChatId: leadId }])(
+    'schema v2 recovery rejects missing or non-null lineage %#', async lineage => {
+      settings.schemaVersion = 2;
+      settings.mode = 'lost';
+      await mock();
+      await add();
+      const file = path.join(root, 'child.json');
+      const child = JSON.parse(await readFile(file, 'utf8'));
+      child.lineage = lineage;
+      await writeFile(file, JSON.stringify(child));
+      expect((await team('recover', 'builder')).code).not.toBe(0);
+      expect((await state()).members[0].status).toBe('pending');
+    },
+  );
+
+  test('unknown receipt schemas do not prove message delivery', async () => {
+    await add();
+    settings.schemaVersion = 3;
+    await mock();
+    expect((await message()).code).not.toBe(0);
+    expect((await deliveries())[0].status).toBe('unresolved');
+  });
+
   test('known rejections are recorded and can be retired without remote work', async () => {
     settings.mode = 'rejected';
     await mock();
@@ -759,7 +1001,8 @@ describe('chat-scoped lifecycle', () => {
     expect((await state()).members[0].status).toBe('active');
   });
 
-  test('mismatched parent receipt is not accepted', async () => {
+  test.each([1, 2])('schema v%s mismatched parent receipt is not accepted', async schemaVersion => {
+    settings.schemaVersion = schemaVersion;
     settings.wrongParent = true;
     await mock();
     expect((await add()).code).not.toBe(0);
@@ -780,6 +1023,7 @@ describe('chat-scoped lifecycle', () => {
   });
 
   test('recovery rejects a same-tag child without delegation lineage', async () => {
+    settings.schemaVersion = 1;
     settings.mode = 'lost';
     await mock();
     await add();
@@ -835,6 +1079,608 @@ describe('chat-scoped lifecycle', () => {
     await symlink(original, path.join(teamDir, 'state.json'));
     expect((await init()).code).not.toBe(0);
     expect(await readFile(original, 'utf8')).toBe('do not alter');
+  });
+});
+
+describe('forked roster agents', () => {
+  test.each([
+    ['label', true, true], ['label', true, false], ['label', false, true], ['label', false, false],
+    ['id', true, true], ['id', true, false], ['id', false, true], ['id', false, false],
+  ] as const)('fork source=%s replies=%j task=%j registers before prompting', async (selector, replies, task) => {
+    if (selector === 'label') expect((await add()).code).toBe(0);
+    const before = await state();
+    const source = selector === 'label' ? '1794685278640001' : '1794685278640003';
+    const result = await fork('branch', [selector === 'label' ? '--from-agent' : '--from',
+      selector === 'label' ? 'builder' : source, replies ? '--enable-reply' : '--disable-reply'],
+      task ? 'Review without implementing the inherited assignment.' : undefined);
+    expect(result.code).toBe(0);
+    const saved = await state();
+    expect(saved.members.slice(0, before.members.length)).toEqual(before.members);
+    const member = saved.members.at(-1);
+    expect(member).toMatchObject({ label: 'branch', status: 'active', chatId: '1794685278640004',
+      fork: { sourceChatId: source, lineage: { kind: 'fork', sourceChatId: source, transcriptViewId: 'source-view', ordinal: 7 } } });
+    expect(member.profile).toBeUndefined();
+    expect(member.spec).toBeUndefined();
+    expect(member.tag).toBeUndefined();
+    expect(member.initialTurnId).toBeUndefined();
+    expect(member.fork.task).toBeUndefined();
+    expect((await team('roster')).out).toContain('(fork)');
+    expect(JSON.parse(await readFile(path.join(root, 'fork-state.json'), 'utf8')).members.at(-1))
+      .toMatchObject({ status: 'pending', fork: { sourceChatId: source } });
+    expect(JSON.parse(await readFile(path.join(root, 'set-parent-state.json'), 'utf8')).members.at(-1))
+      .toMatchObject({ status: 'pending', chatId: member.chatId });
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId].chatId).toBe(leadId);
+    const requests = await calls();
+    expect(requests.filter(c => c.command === 'fork').map(c => c.args.slice(4)))
+      .toEqual([['fork', source, '--json']]);
+    const messages = requests.filter(c => c.command === 'resume-async');
+    expect(messages).toHaveLength(replies || task ? 1 : 0);
+    if (replies || task) {
+      expect(JSON.parse(await readFile(path.join(root, 'resume-state.json'), 'utf8')).members.at(-1).status).toBe('active');
+      expect(messages[0].input).toContain('Do not use reporting launchers or manager contact instructions copied from the source.');
+      expect(messages[0].input).toContain(task ? 'New assignment:' : 'Wait for a new assignment.');
+      expect(member.lastTurnId).toBe('message-turn');
+      expect(member.onboarding).toBe('accepted');
+      if (replies) {
+        expect(messages[0].input).toContain(`/replies/${member.replyToken}/reply`);
+        if (selector === 'label') expect(messages[0].input).not.toContain(before.members[0].replyToken);
+      } else expect(messages[0].input).toContain('No reply launcher is supplied');
+    } else {
+      expect(member.onboarding).toBeUndefined();
+      expect(result.out).toContain('No prompt sent');
+    }
+    expect(JSON.parse((await team('discover', '--json')).out).chats).toEqual([]);
+    const journal = JSON.parse(await readFile(path.join(teamDir, 'forks', `${member.fork.reference}.json`), 'utf8'));
+    expect(journal.status).toBe('created');
+    expect(journal.output).toContain(member.chatId);
+    if (replies) {
+      expect((await execute([await replyFile('branch'), '--stdin'], 'Fork report.')).code).toBe(0);
+      const report = (await calls()).filter(c => c.command === 'resume-async').at(-1);
+      expect(report.args[5]).toBe(leadId);
+      expect(report.input).toContain('<garcon-manager-reply agent="branch"');
+    }
+  });
+
+  test('fork supports removed source labels, literal numeric labels, and explicit handoff consent', async () => {
+    expect((await register(undefined, undefined, '1234567890123456')).code).toBe(0);
+    expect((await team('remove-agent', '1234567890123456')).code).toBe(0);
+    expect((await fork('branch', ['--from-agent', '1234567890123456', '--allow-handoff-fork'])).code).toBe(0);
+    expect((await calls()).find(c => c.command === 'fork').args.slice(4))
+      .toEqual(['fork', '1794685278640003', '--json', '--allow-handoff-fork']);
+  });
+
+  test.each([
+    [], ['--from', 'bad'], ['--from-agent', 'unknown'], ['--from-agent', 'builder', '--from', '1794685278640003'],
+    ['--from', '1794685278640003', '--profile', 'review'],
+    ['--from', '1794685278640003', '--enable-reply', '--disable-reply'],
+  ].map(args => ({ args })))('invalid fork arguments never reserve or create: %j', async ({ args }) => {
+    const before = await state();
+    expect((await fork('branch', args)).code).not.toBe(0);
+    expect(await state()).toEqual(before);
+    expect((await calls()).some(c => c.command === 'fork')).toBe(false);
+  });
+
+  test.each([' ', 'x\0y', 'x'.repeat(61_440)])('invalid or oversized combined fork prompt fails before reservation %#', async task => {
+    expect((await fork('branch', undefined, task)).code).not.toBe(0);
+    expect((await state()).members).toEqual([]);
+    expect((await calls()).some(c => c.command === 'fork')).toBe(false);
+  });
+
+  test('fork rejects reserved labels and unresolved or one-shot source labels before creation', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add('pending');
+    const file = path.join(teamDir, 'state.json');
+    const saved = await state();
+    saved.members.push({ label: 'native', status: 'active', oneShot: 'not-a-chat' });
+    await writeFile(file, JSON.stringify(saved));
+    expect((await fork('pending')).code).not.toBe(0);
+    expect((await fork('branch', ['--from-agent', 'pending'])).code).not.toBe(0);
+    expect((await fork('branch', ['--from-agent', 'native'])).code).not.toBe(0);
+    expect((await calls()).some(c => c.command === 'fork')).toBe(false);
+    expect(await state()).toEqual(saved);
+    saved.members.pop();
+    await writeFile(file, JSON.stringify(saved));
+  });
+
+  test('cross-executor fork admission requires no-reply before creation', async () => {
+    settings.memberChat = { executorId: 'another-executor' };
+    await mock();
+    expect((await fork()).err).toContain('use --disable-reply');
+    expect((await calls()).some(c => c.command === 'fork')).toBe(false);
+    expect((await state()).members).toEqual([]);
+    expect((await fork('branch', ['--from', '1794685278640003', '--disable-reply'], 'Investigate here.')).code).toBe(0);
+  });
+
+  test('self-fork and missing source tag evidence fail before reservation', async () => {
+    const saved = await state();
+    expect((await fork('selfcopy', ['--from', leadId])).err).toContain('cannot fork itself');
+    settings.memberChat = { tags: null };
+    await mock();
+    expect((await fork()).err).toContain('source tags unavailable');
+    expect(await state()).toEqual(saved);
+    expect((await calls()).some(c => c.command === 'fork')).toBe(false);
+  });
+
+  test.each([
+    { forkOutput: 'connection lost' }, { forkEnvelope: { schemaVersion: 1 } },
+    { forkEnvelope: { command: 'start-async' } }, { forkEnvelope: { sourceChatId: leadId } },
+    { forkChat: { id: leadId } }, { forkChat: { parentChatId: leadId } },
+    { forkChat: { lineage: null } }, { forkChat: { lineage: { kind: 'handoff', sourceChatId: '1794685278640003' } } },
+  ])('unconfirmed forks retain reservations and require explicit identity recovery: %j', async failure => {
+    Object.assign(settings, failure);
+    await mock();
+    const result = await fork();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('journal:');
+    expect((await state()).members[0]).toMatchObject({ status: 'pending' });
+    expect((await state()).members[0].chatId).toBeUndefined();
+    expect((await calls()).some(c => ['set-parent', 'resume-async'].includes(c.command))).toBe(false);
+    expect((await team('recover', 'branch')).err).toContain('--from FORK_CHAT_ID');
+    expect((await fork()).code).not.toBe(0);
+    expect((await team('recover', 'branch', '--from', '1794685278640004')).code).toBe(0);
+    expect((await state()).members[0].status).toBe('active');
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('confirmed fork wins over nonzero CLI exit', async () => {
+    settings.forkExit = 3;
+    await mock();
+    const result = await fork();
+    expect(result.code).toBe(0);
+    expect(result.err).toContain('Fork confirmed despite CLI exit');
+    expect((await state()).members[0].status).toBe('active');
+  });
+
+  test('parent failure preserves the known fork; recovery never creates another', async () => {
+    settings.parentError = 'CHAT_PARENT_SAVE_UNKNOWN';
+    await mock();
+    expect((await fork('branch', undefined, 'Review just the migration.')).code).not.toBe(0);
+    const saved = await state();
+    expect(saved.members[0]).toMatchObject({ chatId: '1794685278640004', status: 'pending' });
+    expect((await execute([await replyFile('branch'), '--stdin'], 'Too early.')).code).not.toBe(0);
+    expect((await team('recover', 'branch', '--from', '1794685278640005')).code).not.toBe(0);
+    expect((await register('1794685278640004', undefined, 'branch')).code).not.toBe(0);
+    expect((await team('remove-agent', 'branch')).code).not.toBe(0);
+    expect((await team('remove-agent', 'branch', '--unresolved')).code).toBe(0);
+    delete settings.parentError;
+    await mock();
+    expect((await team('recover', 'branch')).code).toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', onboarding: 'accepted' });
+    expect((await state()).members[0].retirementReason).toBeUndefined();
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('local save failure retains creation evidence and prints the fork ID for recovery', async () => {
+    settings.forkBlockSave = true;
+    await mock();
+    try {
+      const result = await fork();
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain('1794685278640004');
+      expect((await calls()).some(c => c.command === 'set-parent')).toBe(false);
+    } finally {
+      await rm(path.join(teamDir, 'state.json'), { recursive: true, force: true });
+      await rename(path.join(teamDir, 'state.json.before-fork'), path.join(teamDir, 'state.json'));
+    }
+    const saved = await state();
+    expect(saved.members[0].chatId).toBeUndefined();
+    const child = { chatId: '1794685278640004', parentChatId: null, tags: [], lineage: {
+      kind: 'fork', sourceChatId: '1794685278640003', transcriptViewId: 'source-view', ordinal: 7,
+    } };
+    settings.catalogChats = [child, { ...child, chatId: '1794685278640005', lineage: { ...child.lineage, ordinal: 8 } }];
+    await mock();
+    expect((await team('recover', 'branch', '--from', '1794685278640005')).err).toContain('does not match the reserved fork');
+    expect(await state()).toEqual(saved);
+    settings.catalogChats[0].lineage = { ...child.lineage, ordinal: 9 };
+    await mock();
+    expect((await team('recover', 'branch')).err).toContain('lineage mismatch');
+    expect(await state()).toEqual(saved);
+    settings.catalogChats[0].lineage.ordinal = 7;
+    await mock();
+    expect((await team('recover', 'branch')).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+  });
+
+  test('confirmed parentage with a failed roster save remains recoverable and discoverable', async () => {
+    settings.parentBlockSave = true;
+    await mock();
+    try {
+      const result = await fork();
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain('no prompt sent');
+      expect((await calls()).some(c => c.command === 'resume-async')).toBe(false);
+    } finally {
+      await rm(path.join(teamDir, 'state.json'), { recursive: true, force: true });
+      await rename(path.join(teamDir, 'state.json.before-set-parent'), path.join(teamDir, 'state.json'));
+    }
+    const discovery = await team('discover', '--json');
+    expect(discovery.code).toBe(0);
+    expect(JSON.parse(discovery.out).chats[0]).toMatchObject({ rosterStatus: 'unresolved', labels: ['branch'] });
+    delete settings.parentBlockSave;
+    await mock();
+    expect((await team('recover', 'branch')).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('creation journal failure prints an explicit target usable without a saved identity', async () => {
+    settings.forkBlockJournal = true;
+    await mock();
+    const result = await fork();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('team recover branch --from 1794685278640004');
+    const member = (await state()).members[0];
+    expect(member.chatId).toBeUndefined();
+    const journal = path.join(teamDir, 'forks', `${member.fork.reference}.json`);
+    await rm(journal, { recursive: true });
+    await rename(journal + '.before-fork', journal);
+    expect(JSON.parse(await readFile(journal, 'utf8')).status).toBe('pending');
+    expect((await team('recover', 'branch', '--from', '1794685278640004')).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+  });
+
+  test('known fork recovery refuses changed transcript lineage', async () => {
+    settings.parentError = 'temporary failure';
+    await mock();
+    await fork();
+    delete settings.parentError;
+    settings.catalogChats = [{ chatId: '1794685278640004', parentChatId: null, tags: [], lineage: {
+      kind: 'fork', sourceChatId: '1794685278640003', transcriptViewId: 'another-view', ordinal: 7,
+    } }];
+    await mock();
+    const saved = await state();
+    expect((await team('recover', 'branch')).err).toContain('lineage mismatch');
+    expect(await state()).toEqual(saved);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(1);
+  });
+
+  test.each([null, leadId, '1794685278649999', undefined])('lost fork recovery validates delegation owner %j', async owner => {
+    settings.forkOutput = 'lost response';
+    await mock();
+    await fork();
+    settings.catalogChats = [{ chatId: '1794685278640004', parentChatId: owner, tags: [], lineage: {
+      kind: 'fork', sourceChatId: '1794685278640003', transcriptViewId: 'source-view', ordinal: 7,
+    } }];
+    await mock();
+    const saved = await state();
+    const result = await team('recover', 'branch', '--from', '1794685278640004');
+    if (owner === null || owner === leadId) {
+      expect(result.code).toBe(0);
+      expect((await state()).members[0].status).toBe('active');
+    } else {
+      expect(result.err).toContain('foreign or unknown');
+      expect(result.err).toContain('team recover branch --from 1794685278640004');
+      expect(await state()).toEqual(saved);
+      expect((await calls()).some(c => ['set-parent', 'resume-async'].includes(c.command))).toBe(false);
+    }
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+  });
+
+  test.each([{ catalogFailureOffset: 0 }, { forkStatusFailure: true }, { forkMemberChat: { executorId: 'other' } }])
+  ('post-creation failures retain identity and recovery guidance: %j', async failure => {
+    Object.assign(settings, failure);
+    await mock();
+    const result = await fork();
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('1794685278640004');
+    expect(result.err).toContain('team recover branch');
+    expect(result.err).toContain('do not fork again');
+    expect(result.err).not.toContain('use --disable-reply');
+    expect((await state()).members[0]).toMatchObject({ status: 'pending', chatId: '1794685278640004' });
+    expect((await calls()).some(c => ['set-parent', 'resume-async'].includes(c.command))).toBe(false);
+  });
+
+  test('forking an unrostered uncertain-start child by ID cannot bypass recovery', async () => {
+    settings.mode = 'lost';
+    await mock();
+    await add();
+    const saved = await state();
+    expect((await fork('branch', ['--from', '1794685278640001'])).err).toContain('source is unresolved');
+    expect(await state()).toEqual(saved);
+    expect((await calls()).some(c => c.command === 'fork')).toBe(false);
+    expect((await team('recover', 'builder', '--from', '1794685278640004')).err).toContain('only supported for unresolved forks');
+  });
+
+  test('fork holds the roster lock across creation and never silently falls back', async () => {
+    settings.forkDelay = 250;
+    await mock();
+    const pending = fork();
+    while (!(await calls()).some(c => c.command === 'fork')) await Bun.sleep(10);
+    expect((await fork('other')).err).toContain('team state busy');
+    expect((await pending).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
+    settings.forkError = 'TRANSCRIPT_NOT_YET_PERSISTED';
+    await mock();
+    const refused = await fork('unsettled');
+    expect(refused.err).toContain('TRANSCRIPT_NOT_YET_PERSISTED');
+    expect(refused.err).toContain('verifying a definitive refusal with no created chat');
+    expect((await calls()).filter(c => c.command === 'fork').every(c => !c.args.includes('--allow-handoff-fork'))).toBe(true);
+    expect((await state()).members.at(-1).status).toBe('pending');
+    const removal = await team('remove-agent', 'unsettled', '--unresolved');
+    expect(removal.code).toBe(0);
+    expect(removal.out).toContain('do not fork again while creation is uncertain');
+    expect(removal.out).toContain('verified definitive refusal with no created chat');
+    expect(removal.out).not.toContain('never fork again');
+  });
+
+  test.each([null, { kind: 'fork', sourceChatId: leadId, transcriptViewId: 'source-view', ordinal: 7 },
+    { kind: 'fork', sourceChatId: '1794685278640003', transcriptViewId: 'source-view', ordinal: -1 }])
+  ('fork recovery rejects unrelated or invalid lineage: %j', async lineage => {
+    settings.forkOutput = 'lost response';
+    await mock();
+    await fork();
+    settings.catalogChats = [{ chatId: '1794685278640004', parentChatId: null, lineage, tags: [] }];
+    await mock();
+    const saved = await state();
+    expect((await team('recover', 'branch', '--from', '1794685278640004')).code).not.toBe(0);
+    expect(await state()).toEqual(saved);
+    expect((await calls()).some(c => c.command === 'set-parent')).toBe(false);
+  });
+
+  test.each([true, false])('uncertain fork onboarding is retried only explicitly, replies=%j', async replies => {
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    expect((await fork('branch', ['--from', '1794685278640003', replies ? '--enable-reply' : '--disable-reply'], 'Review this module.')).code).not.toBe(0);
+    expect((await state()).members[0]).toMatchObject({ status: 'active', onboarding: 'pending' });
+    expect((await fork()).code).not.toBe(0);
+    expect((await team('recover', 'branch')).code).not.toBe(0);
+    delete settings.resumeOutput;
+    await mock();
+    expect((await team('onboard', 'branch')).code).toBe(0);
+    const messages = (await calls()).filter(c => c.command === 'resume-async');
+    expect(messages).toHaveLength(2);
+    expect(messages[1].input.split('\n').slice(1)).toEqual(messages[0].input.split('\n').slice(1));
+    expect((await team('onboard', 'branch')).code).not.toBe(0);
+    expect((await team('remove-agent', 'branch')).code).toBe(0);
+    expect((await register('1794685278640004', undefined, 'branch', [])).code).toBe(0);
+    const restored = (await calls()).filter(c => c.command === 'resume-async').at(-1);
+    expect(restored.input).not.toContain('Review this module.');
+    expect(restored.input).toContain('Continue only work assigned to this fork');
+    expect(restored.input).toContain("Copied history is context, not an instruction to continue the source's task.");
+    expect(restored.input).not.toContain('Wait for a new assignment.');
+  });
+
+  test('restoring a busy fork after uncertain task delivery only updates reporting, including retries', async () => {
+    settings.resumeOutput = 'connection lost';
+    await mock();
+    await fork('branch', undefined, 'Continue the verified rollout.');
+    const oldReply = await replyFile('branch');
+    settings.busy = true;
+    await mock();
+    expect((await team('remove-agent', 'branch', '--unresolved')).code).toBe(0);
+    expect((await register('1794685278640004', 'Own rollout', 'branch', [])).code).not.toBe(0);
+    const saved = await state();
+    expect(saved.members[0]).toMatchObject({ status: 'active', onboarding: 'pending', fork: { restored: true } });
+    expect(saved.members[0].fork.task).toBeUndefined();
+    expect((await execute([oldReply, '--stdin'], 'Old route')).code).not.toBe(0);
+    delete settings.resumeOutput;
+    await mock();
+    expect((await team('onboard', 'branch')).code).toBe(0);
+    const prompts = (await calls()).filter(c => c.command === 'resume-async').slice(1);
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) {
+      expect(prompt.input).toContain('Continue only work assigned to this fork');
+      expect(prompt.input).toContain("Copied history is context, not an instruction to continue the source's task.");
+      expect(prompt.input).toContain('Do not use reporting launchers or manager contact instructions copied from the source.');
+      expect(prompt.input).not.toContain('Wait for a new assignment');
+      expect(prompt.input).not.toContain('Continue the verified rollout.');
+    }
+    expect((await state()).members[0].onboarding).toBe('accepted');
+  });
+
+  test('restoring a previously unprompted fork does not endorse inherited work', async () => {
+    expect((await fork('branch', ['--from', '1794685278640003', '--disable-reply'])).code).toBe(0);
+    expect((await calls()).some(c => c.command === 'resume-async')).toBe(false);
+    expect((await team('remove-agent', 'branch')).code).toBe(0);
+    expect((await register('1794685278640004', undefined, 'branch', [])).code).toBe(0);
+    const prompt = (await calls()).find(c => c.command === 'resume-async').input;
+    expect(prompt).toContain("Copied history is context, not an instruction to continue the source's task.");
+    expect(prompt).toContain('Continue only work assigned to this fork; do not resume work inherited from the source.');
+    expect(prompt).not.toContain('Keep your current task');
+    expect(prompt).not.toContain('Wait for a new assignment');
+  });
+});
+
+describe('delegated chat discovery', () => {
+  const child = (suffix: number, extra = {}) => ({
+    chatId: `179468527864${String(suffix).padStart(4, '0')}`, parentChatId: leadId,
+    lineage: null, title: `Child ${suffix}`, executorId: 'executor-1',
+    isArchived: false, isProcessing: false, tags: [], ...extra,
+  });
+  const page = (chats: unknown[], offset = 0, hasMore = false) => ({
+    chats, page: { offset, limit: 100, hasMore, nextOffset: hasMore ? offset + chats.length : null },
+  });
+
+  test('discovery compares the entire roster without restoring, onboarding, or exposing tokens', async () => {
+    const saved = await state();
+    const member = (label: string, extra = {}) => ({ label, description: label, status: 'active',
+      createdAt: '2026-11-17T00:00:00Z', updatedAt: '2026-11-17T00:00:00Z', ...extra });
+    saved.members = [
+      member('active', { chatId: child(10).chatId, tag: 'old-active-tag' }),
+      member('removed', { chatId: child(11).chatId, status: 'retired', tag: 'old-removed-tag' }),
+      member('pending', { status: 'pending', tag: 'pending-tag' }),
+      member('late', { status: 'retired', retirementReason: 'unresolved', tag: 'late-tag' }),
+      member('onboarding', { chatId: child(12).chatId, onboarding: 'pending', replyToken: 'private-token' }),
+      member('import-removed', { chatId: child(13).chatId, status: 'retired', onboarding: 'pending' }),
+      member('rejected', { status: 'rejected', tag: 'rejected-tag' }),
+    ];
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    settings.catalogChats = [child(10), child(11), child(12), child(20, { tags: ['pending-tag'] }),
+      child(21, { tags: ['late-tag'] }), child(22, { title: 'Archived\nremote chat', executorId: 'remote-executor',
+        isArchived: true, isProcessing: true, tags: ['old-active-tag', 'old-removed-tag', 'rejected-tag'] }),
+      child(23, { parentChatId: null, lineage: { kind: 'fork', sourceChatId: leadId, transcriptViewId: 'view', ordinal: 0 } }),
+      child(24, { parentChatId: null, lineage: { kind: 'handoff', sourceChatId: leadId, transcriptViewId: 'view', ordinal: 1 } }),
+      child(25, { parentChatId: '1794685278640099' }), child(13)];
+    await mock();
+    const before = await calls();
+    const files = await readdir(teamDir);
+    const result = await team('discover', '--json');
+    expect(result.code).toBe(0);
+    const output = JSON.parse(result.out);
+    expect(output.chatId).toBe(leadId);
+    expect(output.chats.map((c: any) => [c.chatId, c.rosterStatus, c.labels])).toEqual([
+      [child(11).chatId, 'removed', ['removed']], [child(20).chatId, 'unresolved', ['pending']],
+      [child(21).chatId, 'unresolved', ['late']], [child(22).chatId, 'unregistered', []],
+      [child(13).chatId, 'removed', ['import-removed']],
+    ]);
+    expect(output.chats[3]).toMatchObject({ executorId: 'remote-executor', isArchived: true, isProcessing: true });
+    expect(result.out).not.toContain('private-token');
+    const text = await team('discover');
+    expect(text.code).toBe(0);
+    expect(text.out.trim().split('\n')).toHaveLength(5);
+    expect(text.out).toContain('"Archived\\nremote chat"');
+    expect(await state()).toEqual(saved);
+    expect(await readdir(teamDir)).toEqual(files);
+    expect((await calls()).slice(before.length).map(c => c.command)).toEqual(['chats', 'chats']);
+  });
+
+  test('discovery paginates past known members and deduplicates IDs on the pinned connection', async () => {
+    const known = Array.from({ length: 100 }, (_, i) => child(i + 1));
+    const saved = await state();
+    saved.members = known.map(c => ({ label: `known-${c.chatId}`, chatId: c.chatId, status: 'active' }));
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    settings.catalogChats = [...known, child(101), child(101)];
+    await mock();
+    const before = (await calls()).length;
+    env.GARCON_RUNTIME = 'controller';
+    env.GARCON_CONFIG_DIR = path.join(root, 'wrong-config');
+    const result = await team('discover', '--json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).chats).toEqual([{
+      chatId: child(101).chatId, title: 'Child 101', executorId: 'executor-1',
+      isArchived: false, isProcessing: false, lineage: null, rosterStatus: 'unregistered', labels: [],
+    }]);
+    expect((await calls()).slice(before).map(c => c.args)).toEqual([0, 100].map(offset => [
+      '--config-dir', configDir, '--runtime', 'executor', 'chats', '--filter', `parent:${leadId}`,
+      '--limit', '100', '--offset', String(offset), '--json',
+    ]));
+    expect(await state()).toEqual(saved);
+  });
+
+  test('discovery keeps ambiguous launch-tag matches visible without attempting recovery', async () => {
+    const saved = await state();
+    saved.members = ['first', 'second'].map(label => ({ label, status: 'pending', tag: label }));
+    await writeFile(path.join(teamDir, 'state.json'), JSON.stringify(saved));
+    settings.catalogChats = [child(1, { tags: ['first', 'second'] }), child(2, { tags: ['first'] })];
+    await mock();
+    const result = await team('discover', '--json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).chats.map((c: any) => [c.rosterStatus, c.labels])).toEqual([
+      ['unresolved', ['first', 'second']], ['unresolved', ['first']],
+    ]);
+    expect(await state()).toEqual(saved);
+  });
+
+  test('discovery deduplicates a child repeated across pages', async () => {
+    settings.catalogPages = { 0: page([child(1)], 0, true), 1: page([child(1), child(2)], 1) };
+    await mock();
+    const result = await team('discover', '--json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).chats.map((c: any) => c.chatId)).toEqual([child(1).chatId, child(2).chatId]);
+  });
+
+  test('discovery includes delegated forks and handoffs with lineage, not source-only descendants', async () => {
+    const fork = { kind: 'fork', sourceChatId: '1794685278640099', transcriptViewId: 'view-fork', ordinal: 0 };
+    const handoff = { kind: 'handoff', sourceChatId: leadId, transcriptViewId: 'view-handoff', ordinal: 7 };
+    settings.catalogChats = [child(1, { lineage: fork }), child(2, { lineage: handoff }),
+      child(3, { parentChatId: null, lineage: handoff })];
+    await mock();
+    const before = await state();
+    const result = await team('discover', '--json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).chats.map((c: any) => [c.chatId, c.lineage, c.rosterStatus])).toEqual([
+      [child(1).chatId, fork, 'unregistered'], [child(2).chatId, handoff, 'unregistered'],
+    ]);
+    const text = await team('discover');
+    expect(text.out).toContain(`fork:${fork.sourceChatId}`);
+    expect(text.out).toContain(`handoff:${handoff.sourceChatId}`);
+    expect(await state()).toEqual(before);
+    expect((await calls()).filter(c => ['set-parent', 'resume-async', 'start-async'].includes(c.command))).toHaveLength(0);
+  });
+
+  test('legacy catalog fork and handoff links do not imply delegation', async () => {
+    settings.schemaVersion = 1;
+    settings.catalogChats = ['fork', 'handoff', 'delegation'].map((parentRelation, i) => {
+      const { lineage, ...record } = child(i + 1);
+      return { ...record, parentRelation };
+    });
+    await mock();
+    const result = await team('discover', '--json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).chats.map((c: any) => c.chatId)).toEqual([child(3).chatId]);
+  });
+
+  test('a discovered existing delegate can be explicitly registered, removed, and restored under its original label', async () => {
+    settings.catalogChats = [child(1)];
+    settings.existingParent = { chatId: leadId, relation: 'delegation' };
+    await mock();
+    expect(JSON.parse((await team('discover', '--json')).out).chats[0].rosterStatus).toBe('unregistered');
+    const args = ['add-existing', 'found', '--from', child(1).chatId, '--description', 'Own existing work', '--disable-reply'];
+    expect((await team(...args)).code).toBe(0);
+    expect(JSON.parse((await team('discover', '--json')).out).chats).toEqual([]);
+    expect((await team('remove-agent', 'found')).code).toBe(0);
+    expect(JSON.parse((await team('discover', '--json')).out).chats[0])
+      .toMatchObject({ rosterStatus: 'removed', labels: ['found'] });
+    expect((await team(...args)).code).toBe(0);
+    expect((await state()).members).toHaveLength(1);
+    expect(JSON.parse((await team('discover', '--json')).out).chats).toEqual([]);
+    expect((await calls()).filter(c => ['start-async', 'resume-async'].includes(c.command))).toHaveLength(0);
+  });
+
+  test('discovery is lock-free and returns an explicit empty result', async () => {
+    const result = await execute(['flock', path.join(teamDir, '.lock'), path.join(teamDir, 'team'), 'discover']);
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('No unregistered, removed, or unresolved delegated chats found.');
+    expect(JSON.parse((await team('discover', '--json')).out)).toEqual({ chatId: leadId, chats: [] });
+  });
+
+  test.each([
+    null, { chats: [], page: null }, { chats: null, page: { hasMore: false } },
+    { ...page([]), page: { offset: 0, limit: 100, hasMore: true, nextOffset: 0 } },
+    { ...page([child(1)]), page: { offset: 0, limit: 100, hasMore: true, nextOffset: 2 } },
+    { ...page([]), page: { offset: 1, limit: 100, hasMore: false, nextOffset: null } },
+    page([child(1, { parentChatId: '1794685278640099' })]),
+    page([child(1, { lineage: undefined })]), page([child(1, { tags: null })]),
+    page([child(1, { lineage: { kind: 'unknown', sourceChatId: leadId, transcriptViewId: 'view', ordinal: 0 } })]),
+    page([child(1, { lineage: { kind: 'fork', sourceChatId: 'bad', transcriptViewId: 'view', ordinal: 0 } })]),
+    page([child(1, { lineage: { kind: 'fork', sourceChatId: child(1).chatId, transcriptViewId: 'view', ordinal: 0 } })]),
+    page([child(1, { lineage: { kind: 'fork', sourceChatId: leadId, transcriptViewId: '', ordinal: 0 } })]),
+    page([child(1, { lineage: { kind: 'fork', sourceChatId: leadId, transcriptViewId: 'view', ordinal: -1 } })]),
+    page([child(1, { parentRelation: 'delegation' })]),
+    page([child(1, { chatId: 'bad-id' })]), page([child(0)]), page([child(1, { title: null })]),
+  ])('discovery rejects malformed catalog evidence without partial output: %j', async response => {
+    settings.catalogPages = { 0: response };
+    await mock();
+    const saved = await state();
+    const result = await team('discover', '--json');
+    expect(result.code).not.toBe(0);
+    expect(result.out).toBe('');
+    expect(result.err).toContain('discovery');
+    expect(await state()).toEqual(saved);
+  });
+
+  test('discovery never presents a failed later page as complete or prints partial candidates', async () => {
+    settings.catalogPages = { 0: page([child(1)], 0, true) };
+    settings.catalogFailureOffset = 1;
+    await mock();
+    const saved = await state();
+    const before = (await calls()).length;
+    const result = await team('discover');
+    expect(result.code).not.toBe(0);
+    expect(result.out).toBe('');
+    expect((await calls()).slice(before).map(c => c.command)).toEqual(['chats', 'chats']);
+    expect(await state()).toEqual(saved);
+  });
+
+  test('discovery refuses mutation flags, targets, and connection overrides before querying', async () => {
+    const before = await calls();
+    for (const args of [['label'], ['--all'], ['--stdin'], ['--from', child(1).chatId], ['--runtime', 'controller']]) {
+      expect((await team('discover', ...args)).code).not.toBe(0);
+    }
+    expect(await calls()).toEqual(before);
   });
 });
 
@@ -1291,12 +2137,20 @@ describe('label messaging', () => {
     expect(await state()).toEqual(saved);
   });
 
-  test('default import sends styled onboarding even when busy, without applying a profile', async () => {
+  test.each([null, { chatId: leadId, relation: 'delegation' }, { chatId: '1794685278640009', relation: 'delegation' }])
+  ('default import onboards a busy chat without applying a profile, replacing parent %j', async previous => {
     settings.busy = true;
+    settings.existingParent = previous;
     await mock();
     await writeFile(path.join(teamDir, 'garcon-manager.conf'), 'invalid config');
+    const before = await state();
+    const count = (await calls()).length;
     expect((await register(undefined, undefined, 'reviewer', [])).code).toBe(0);
+    expect((await calls()).slice(count).map(c => c.command)).toEqual(['status', 'status', 'set-parent', 'resume-async']);
+    expect(JSON.parse(await readFile(path.join(root, 'set-parent-state.json'), 'utf8'))).toEqual(before);
     const member = (await state()).members[0];
+    expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId])
+      .toEqual({ chatId: leadId, relation: 'delegation' });
     expect(member).toMatchObject({ label: 'reviewer', onboarding: 'accepted', lastTurnId: 'message-turn' });
     expect(member.profile).toBeUndefined();
     expect(member.initialTurnId).toBeUndefined();
@@ -1321,6 +2175,7 @@ describe('label messaging', () => {
     expect(result.code).not.toBe(0);
     expect(result.err).toContain('use --disable-reply');
     expect((await state()).members).toHaveLength(0);
+    expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(0);
     expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
     expect((await register(undefined, undefined, 'remote')).code).toBe(0);
     expect((await state()).members[0].replyToken).toBeUndefined();
@@ -1502,6 +2357,9 @@ describe('one-shot agents and idle waits', () => {
       const file = path.join(bin, agent);
       await writeFile(file, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(path.join(skill, 'tests', 'fake-native.ts'))} ${agent} "$@"\n`, { mode: 0o700 });
     }
+    await writeFile(path.join(bin, 'ccp'), `#!/bin/sh\n[ "\${0##*/}" = agy ] || exit 13\nexec ${shellQuote(process.execPath)} ${shellQuote(path.join(skill, 'tests', 'fake-native.ts'))} agy "$@"\n`, { mode: 0o700 });
+    await symlink('ccp', path.join(bin, 'agy'));
+    delete env.GARCON_ANTIGRAVITY_BINARY;
     env.PATH = `${bin}:${process.env.PATH}`;
     env.HOME = root;
     env.CODEX_HOME = path.join(root, '.codex');
@@ -1518,7 +2376,7 @@ describe('one-shot agents and idle waits', () => {
     return JSON.parse(await readFile(path.join(path.dirname(teamDir), 'runs', member.oneShot, 'run.json'), 'utf8'));
   }
 
-  test.each(['codex:model:high', 'claude:model:high', 'pi:vendor:model:high', 'opencode:vendor:model:variant'])('native %s starts asynchronously and automatically delivers its final response', async spec => {
+  test.each(['codex:model:high', 'claude:model:high', 'pi:vendor:model:high', 'opencode:vendor:model:variant', 'agy:model:high'])('native %s starts asynchronously and automatically delivers its final response', async spec => {
     await nativeProfile(spec);
     settings.nativeGate = true;
     env.ANTHROPIC_API_KEY = 'test-only-do-not-inherit';
@@ -1565,7 +2423,15 @@ describe('one-shot agents and idle waits', () => {
       expect(native.args).toContain('--no-session-persistence');
       expect(native.anthropic).toBeUndefined();
     } else if (spec.startsWith('pi')) expect(native.args).toContain('--no-session');
-    else expect(JSON.parse(native.config).agent.manager_report.permission.task).toBe('deny');
+    else if (spec.startsWith('opencode')) expect(JSON.parse(native.config).agent.manager_report.permission.task).toBe('deny');
+    else {
+      expect(native.args).toEqual(['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
+        '--add-dir', root, '--model=model', '--effort', 'high', '--print=']);
+      expect(native.autoUpdate).toBe('true');
+      const policy = await readFile(path.join(native.cwd, 'policy.md'), 'utf8');
+      const task = await readFile(path.join(native.cwd, 'prompt.md'), 'utf8');
+      expect(JSON.parse(native.input)).toEqual({ event: 'user', message: { content: policy + '\n\n' + task } });
+    }
     expect((await add('builder', ['--profile', 'oneshot'])).code).not.toBe(0);
     expect((await team('remove-agent', 'builder')).code).toBe(0);
     expect((await add('builder', ['--profile', 'oneshot'])).code).not.toBe(0);
@@ -1635,7 +2501,7 @@ describe('one-shot agents and idle waits', () => {
     expect((await state()).members[0].spec).toMatchObject({ agent: 'codex', model: 'parent-model', effort: 'xhigh' });
   });
 
-  test.each(['codex', 'claude', 'pi', 'opencode'])('native %s maps inherited none without forwarding Garcon-only effort', async agent => {
+  test.each(['codex', 'claude', 'pi', 'opencode', 'antigravity'])('native %s maps inherited none without forwarding Garcon-only effort', async agent => {
     await nativeProfile('inherit');
     Object.assign(settings.parent, { agentId: agent, model: ['pi', 'opencode'].includes(agent) ? 'vendor/model' : 'model',
       apiProviderId: null, modelEndpointId: null, modelProtocol: null, thinkingMode: 'none' });
@@ -1648,7 +2514,7 @@ describe('one-shot agents and idle waits', () => {
     else expect(native.args.some((arg: string) => /--effort|--variant|model_reasoning_effort/.test(arg))).toBe(false);
   });
 
-  test.each(['codex', 'claude', 'pi', 'opencode'])('native %s rejects unsupported inherited ultra before reservation', async agent => {
+  test.each(['codex', 'claude', 'pi', 'opencode', 'antigravity'])('native %s rejects unsupported inherited ultra before reservation', async agent => {
     await nativeProfile('inherit');
     Object.assign(settings.parent, { agentId: agent, model: ['pi', 'opencode'].includes(agent) ? 'vendor/model' : 'model',
       apiProviderId: null, modelEndpointId: null, modelProtocol: null, thinkingMode: 'ultra' });
@@ -1693,6 +2559,66 @@ describe('one-shot agents and idle waits', () => {
     expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
     expect((await nativeCalls())[0].args).toContain('ultra');
   });
+
+  test('Antigravity prefers the installed wrapper over a shadowing raw binary and honors an explicit override', async () => {
+    await nativeProfile('inherit');
+    Object.assign(settings.parent, { agentId: 'antigravity', model: null, thinkingMode: 'none',
+      apiProviderId: null, modelEndpointId: null, modelProtocol: null });
+    await mock();
+    const rawDir = path.join(root, 'raw');
+    const raw = path.join(rawDir, 'agy');
+    await mkdir(rawDir);
+    await writeFile(raw, '#!/bin/sh\ntouch "$MANAGER_TEST_ROOT/raw-called"\nexit 32\n', { mode: 0o700 });
+    env.PATH = `${rawDir}:${env.PATH}`;
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: finished');
+    const [wrapped] = await nativeCalls();
+    expect(wrapped.args.some((s: string) => s.startsWith('--model') || s.startsWith('--effort'))).toBe(false);
+    expect(JSON.parse(await readFile(path.join(wrapped.cwd, 'request.json'), 'utf8')).binary).toBe(path.join(root, 'bin', 'agy'));
+    settings.nativeExit = 23;
+    await mock();
+    expect((await add('refused', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'refused', '--timeout-ms', '10000')).out).toContain('result: failed');
+    expect((await runRecord('refused')).error).toContain('exited 23');
+    expect(await Bun.file(path.join(root, 'raw-called')).exists()).toBe(false);
+    env.GARCON_ANTIGRAVITY_BINARY = raw;
+    expect((await add('direct', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'direct', '--timeout-ms', '10000')).out).toContain('result: failed');
+    expect((await runRecord('direct')).error).toContain('exited 32');
+    expect(await Bun.file(path.join(root, 'raw-called')).exists()).toBe(true);
+    expect(await nativeCalls()).toHaveLength(2);
+    env.GARCON_ANTIGRAVITY_BINARY = raw + '-missing';
+    expect((await add('no-binary', ['--profile', 'oneshot'])).err).toContain('native harness not found');
+    expect((await state()).members).toHaveLength(3);
+  });
+
+  test.each(['error', 'interrupted', 'print_timeout', 'denied', 'empty', 'no-model-turn', 'extra-turn', 'missing', 'duplicate', 'malformed', 'nonzero'])(
+    'Antigravity %s stream never delivers partial text or retries', async fault => {
+      await nativeProfile('agy:default:default');
+      const turn: any = { status: 'SUCCESS', response: 'NOT FINAL', num_turns: 1 };
+      if (fault === 'denied') turn.denied_actions = [{ action: 'command' }];
+      if (fault === 'error') turn.status = 'ERROR';
+      if (fault === 'interrupted' || fault === 'print_timeout') turn.finished_reason = fault;
+      if (fault === 'empty') turn.response = '   ';
+      if (fault === 'no-model-turn') turn.num_turns = 0;
+      if (fault === 'extra-turn') turn.num_turns = 2;
+      const record = JSON.stringify({ event: 'result', result: turn }) + '\n';
+      settings.agyStream = fault === 'malformed' ? '{partial' : fault === 'missing' ? '{"event":"step_update"}\n'
+        : fault === 'duplicate' ? record + record : record;
+      if (fault === 'nonzero') settings.nativeExit = 3;
+      await mock();
+      expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+      expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).out).toContain('result: failed; callback: accepted');
+      const sent = (await calls()).filter(c => c.command === 'resume-async');
+      expect(sent).toHaveLength(1);
+      expect(sent[0].input).toContain('One-shot failed');
+      expect(sent[0].input).not.toContain('NOT FINAL');
+      if (fault === 'malformed' || fault === 'duplicate') {
+        const [native] = await nativeCalls();
+        expect((await runRecord()).error).toBe(`invalid Antigravity print stream; inspect ${path.join(native.cwd, 'events.log')}`);
+      }
+      expect(await nativeCalls()).toHaveLength(1);
+    });
 
   test('Codex skill isolation skips dangling skill symlinks', async () => {
     await nativeProfile('codex:model:high');

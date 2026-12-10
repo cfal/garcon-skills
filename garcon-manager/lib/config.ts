@@ -32,7 +32,7 @@ export interface Config {
 
 const namePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const efforts = new Set(['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-const reservedAliases = new Set(['inherit', 'codex', 'claude', 'pi', 'opencode', 'amp', 'cursor',
+const reservedAliases = new Set(['inherit', 'codex', 'claude', 'pi', 'opencode', 'antigravity', 'agy', 'amp', 'cursor',
   'factory', 'shell', 'direct-openai-compatible', 'direct-openai-responses-compatible',
   'direct-anthropic-compatible']);
 
@@ -87,6 +87,13 @@ export function parseSpec(value: string, aliases = new Map<string, string>(), on
   if (!model.trim() || model !== model.trim()) throw new Error('model must be nonblank without surrounding whitespace');
   name(agent, 'agent');
   const effort = resolved.slice(last + 1);
+  if (agent === 'antigravity' || agent === 'agy') {
+    if (/[:,]/.test(model)) throw new Error('invalid Antigravity model ID');
+    if (effort !== 'default' && (!oneShot || !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort))) {
+      throw new Error(oneShot ? `invalid Antigravity native effort: ${effort}` : 'Garcon Antigravity effort is part of the model ID; use :default');
+    }
+    return { agent: 'antigravity', model, ...(effort === 'default' ? {} : { effort }) };
+  }
   if (oneShot) {
     let nativeModel = model;
     let provider: string | undefined;
@@ -166,6 +173,9 @@ export function parseConfig(source: string): Config {
     const spec = parseSpec(profile.spec, aliases, profile['one-shot'] === 'true');
     if (profile['one-shot'] === 'true' && (profile.provider || profile.endpoint)) {
       throw new Error(`${key}: one-shot profiles use native CLI authentication, not Garcon provider/endpoint overrides`);
+    }
+    if (spec !== 'inherit' && spec.agent === 'antigravity' && (profile.provider || profile.endpoint)) {
+      throw new Error(`${key}: Antigravity does not accept Garcon provider/endpoint overrides`);
     }
     if ((profile.provider || profile.endpoint) && spec === 'inherit') {
       throw new Error(`${key}: inherit cannot override provider or endpoint`);

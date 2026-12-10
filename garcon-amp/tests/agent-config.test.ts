@@ -19,6 +19,12 @@ describe('agent specifications', () => {
   test('parses and canonicalizes every supported grammar', () => {
     const cases = [
       {
+        spec: 'agy:gemini-4-neon:xhigh',
+        expected: { agent: 'agy', model: 'gemini-4-neon', effort: 'xhigh' },
+        provider: '',
+        level: 'xhigh',
+      },
+      {
         spec: 'codex:GPT-5.6-Sol:max',
         expected: { agent: 'codex', model: 'GPT-5.6-Sol', effort: 'max' },
         provider: '',
@@ -127,6 +133,10 @@ describe('agent specifications', () => {
       'claude:model:max:extra',
       'claude::max',
       'claude:model:minimal',
+      'agy:model',
+      'agy:model:minimal',
+      'agy::low',
+      'agy:provider:model:low',
       'pi:provider:model',
       'pi:provider:model:high:extra',
       'pi::model:high',
@@ -155,7 +165,7 @@ describe('agent specifications', () => {
     ]);
 
     expect(parseSpecAliasName('GLM_5.3-fast')).toBe('GLM_5.3-fast');
-    for (const name of ['', '.hidden', 'contains space', 'codex', 'claude', 'pi', 'opencode']) {
+    for (const name of ['', '.hidden', 'contains space', 'codex', 'claude', 'agy', 'pi', 'opencode']) {
       expect(() => parseSpecAliasName(name)).toThrow();
     }
 
@@ -164,6 +174,8 @@ describe('agent specifications', () => {
       'codex:model:high',
       'claude:model',
       'claude:model:xhigh',
+      'agy:model',
+      'agy:model:default',
       'pi:provider:model',
       'pi:provider:model:high',
       'opencode:provider:model',

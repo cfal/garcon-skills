@@ -1,21 +1,21 @@
 export const ROLE_NAMES = ['oracle', 'finder', 'librarian', 'reporter'] as const;
 
-const AGENT_NAMES = ['codex', 'claude', 'pi', 'opencode'] as const;
+const AGENT_NAMES = ['codex', 'claude', 'agy', 'pi', 'opencode'] as const;
 const RESERVED_SPEC_ALIAS_NAMES = new Set<string>(AGENT_NAMES);
 
 export type RoleName = (typeof ROLE_NAMES)[number];
 
 const CODEX_EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-const CLAUDE_EFFORTS = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+const STANDARD_EFFORTS = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 const PI_EFFORTS = ['default', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 type CodexEffort = (typeof CODEX_EFFORTS)[number];
-type ClaudeEffort = (typeof CLAUDE_EFFORTS)[number];
+type StandardEffort = (typeof STANDARD_EFFORTS)[number];
 type PiEffort = (typeof PI_EFFORTS)[number];
 
 export type AgentConfig =
   | { agent: 'codex'; model: string; effort: CodexEffort }
-  | { agent: 'claude'; model: string; effort: ClaudeEffort }
+  | { agent: 'claude' | 'agy'; model: string; effort: StandardEffort }
   | { agent: 'pi'; provider: string; model: string; effort: PiEffort }
   | { agent: 'opencode'; provider: string; model: string; variant: string };
 
@@ -45,11 +45,12 @@ export function parseAgentSpec(spec: string): AgentConfig {
       assertValue('model', model);
       return { agent, model, effort: parseLevel('codex effort', fields[2]!, CODEX_EFFORTS) };
     }
-    case 'claude': {
-      if (fields.length !== 3) throw new Error('claude requires model and effort');
+    case 'claude':
+    case 'agy': {
+      if (fields.length !== 3) throw new Error(`${agent} requires model and effort`);
       const model = fields[1]!;
       assertValue('model', model);
-      return { agent, model, effort: parseLevel('claude effort', fields[2]!, CLAUDE_EFFORTS) };
+      return { agent, model, effort: parseLevel(`${agent} effort`, fields[2]!, STANDARD_EFFORTS) };
     }
     case 'pi': {
       if (fields.length !== 4) throw new Error('pi requires provider, model, and effort');
@@ -94,6 +95,7 @@ export function parseSpecAliasTarget(target: string) {
     switch (agent) {
       case 'codex':
       case 'claude':
+      case 'agy':
         if (fields.length !== 2) break;
         assertValue('model', fields[1]!);
         return target;
@@ -133,6 +135,7 @@ export function canonicalAgentSpec(config: AgentConfig) {
   switch (config.agent) {
     case 'codex':
     case 'claude':
+    case 'agy':
       return `${config.agent}:${config.model}:${config.effort}`;
     case 'pi':
       return `${config.agent}:${config.provider}:${config.model}:${config.effort}`;

@@ -17,6 +17,7 @@ if [[ "$GARCON_CLI_RUNNER" == bun ]]; then
 fi
 TRANSCRIPT_QUERY_PATH=__TRANSCRIPT_QUERY_PATH__
 TRANSCRIPT_XML_PATH=__TRANSCRIPT_XML_PATH__
+AGY_PRINT_PATH=__AGY_PRINT_PATH__
 if [[ "$ROLE" == reporter ]]; then
   export TRANSCRIPT_QUERY_PATH
 fi
@@ -306,7 +307,7 @@ add_active_spec_alias() {
     exit 1
   fi
   case "$alias_name" in
-    codex|claude|pi|opencode)
+    codex|claude|agy|pi|opencode)
       printf '%s: reserved active spec alias name: %s\n' "$ROLE" "$alias_name" >&2
       exit 1
       ;;
@@ -433,7 +434,7 @@ parse_agent_spec() {
       esac
       canonical="$AGENT:$MODEL:$EFFORT_OR_VARIANT"
       ;;
-    claude)
+    claude|agy)
       if [[ -z "$first" || -z "$second" || -n "$third" || -n "$extra" ]]; then
         return 1
       fi
@@ -469,7 +470,7 @@ parse_spec_alias_target() {
   if parse_agent_spec "$target"; then
     return 0
   fi
-  if [[ "$target" =~ ^(codex|claude):[^,:]+$ ]]; then
+  if [[ "$target" =~ ^(codex|claude|agy):[^,:]+$ ]]; then
     return 0
   fi
   [[ "$target" =~ ^(pi|opencode):[A-Za-z0-9._-]+:[^,:]+$ ]]
@@ -494,7 +495,7 @@ validate_stored_spec_label() {
   fi
   name=${label%%:*}
   if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then return 1; fi
-  case "$name" in codex|claude|pi|opencode) return 1 ;; esac
+  case "$name" in codex|claude|agy|pi|opencode) return 1 ;; esac
   if [[ "$label" == *:* ]]; then
     level=${label#*:}
     if [[ -z "$level" || "$level" == *:* || "$level" == *,* || "$level" == *$'\r'* ]]; then
@@ -1848,6 +1849,16 @@ run_claude() {
   return "$status"
 }
 
+run_agy() (
+  if [[ -L "$AGY_PRINT_PATH" || ! -f "$AGY_PRINT_PATH" || ! -r "$AGY_PRINT_PATH" ]]; then
+    printf '%s: Antigravity print adapter is unavailable: %s\n' "$ROLE" "$AGY_PRINT_PATH" >&2
+    return 1
+  fi
+  cd "$INVOCATION_PATH" || return
+  export GARCON_AMP_SPECIALIST_DEPTH=1 AGY_CLI_DISABLE_AUTO_UPDATE=true
+  print_invocation_prompt | bun "$AGY_PRINT_PATH" "$ROLE" "$MODEL" "$EFFORT_OR_VARIANT" "$policy_prompt_path"
+)
+
 run_pi() {
   local status tool_names=read,grep,find,ls,bash,edit,write
   local -a command
@@ -2088,6 +2099,7 @@ run_selected_agent() {
   case "$AGENT" in
     codex) run_codex ;;
     claude) run_claude ;;
+    agy) run_agy ;;
     pi) run_pi ;;
     opencode) run_opencode ;;
     *)

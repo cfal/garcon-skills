@@ -28,6 +28,25 @@ describe('configuration', () => {
     expect(() => parseSpec(spec, new Map(), true)).toThrow();
   });
 
+  test.each([false, true])('Antigravity canonicalizes its agent name and validates mode-specific selections (one-shot=%s)', oneShot => {
+    for (const agent of ['antigravity', 'agy']) {
+      expect(parseSpec(`${agent}:gemini-3.1-pro-high:default`, new Map(), oneShot))
+        .toEqual({ agent: 'antigravity', model: 'gemini-3.1-pro-high' });
+      expect(parseSpec('worker:default', new Map([['worker', agent + ':default']]), oneShot))
+        .toEqual({ agent: 'antigravity', model: 'default' });
+      for (const suffix of ['model:ultra', 'provider:model:default', 'a,b:default']) {
+        expect(() => parseSpec(`${agent}:${suffix}`, new Map(), oneShot)).toThrow();
+      }
+      for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+        const parse = () => parseSpec(`${agent}:model:${effort}`, new Map(), oneShot);
+        if (oneShot) expect(parse()).toEqual({ agent: 'antigravity', model: 'model', effort });
+        else expect(parse).toThrow('use :default');
+      }
+      expect(() => parseConfig(config.replace('inherit', agent + ':default:default') + `provider=route\none-shot=${oneShot}\n`))
+        .toThrow('provider/endpoint');
+    }
+  });
+
   test('inline profile prompts reject NUL and excessive bytes', () => {
     for (const prompt of ['text\0binary', 'a'.repeat(48 * 1024 + 1)]) {
       expect(() => parseConfig(`[profile:default]\nspec=inherit\nprompt=${prompt}\n`)).toThrow('prompt must contain no NUL');
@@ -98,7 +117,7 @@ describe('configuration', () => {
 
   test('aliases cannot append model segments or shadow built-in agents', () => {
     expect(() => parseSpec('worker:extra:high', new Map([['worker', 'codex:model']]))).toThrow('single');
-    for (const alias of ['amp', 'cursor', 'factory', 'shell', 'direct-openai-compatible']) {
+    for (const alias of ['amp', 'cursor', 'factory', 'shell', 'direct-openai-compatible', 'antigravity', 'agy']) {
       expect(() => parseConfig(`[spec-alias]\n${alias}=codex:model\n` + config)).toThrow('reserved');
     }
   });

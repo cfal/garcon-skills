@@ -8,7 +8,7 @@ This README is for people reading or maintaining the code. [SKILL.md](SKILL.md) 
 
 Requirements: Bun, `flock`, a POSIX shell for generated launchers, and a running Garcon installation whose CLI supports async start/resume, steering, presentation flags, and JSON receipts.
 
-One-shot profiles additionally require their native Codex, Claude, Pi, or OpenCode binary and authentication on the launcher host. They are async-only and use native tool permissions, not a Garcon executor or permission-mode translation.
+One-shot profiles additionally require their native Codex, Claude, Pi, OpenCode, or Antigravity (`agy`) binary and authentication on the launcher host. They are async-only and use native tool permissions, not a Garcon executor or permission-mode translation.
 
 From this directory, setup takes the manager's current chat ID:
 
@@ -32,16 +32,21 @@ FOLLOW_UP
 "$TEAM" wait storage-review
 "$TEAM" export storage-review
 "$TEAM" roster
+"$TEAM" discover
 
-"$RECOVER_AGENT" rollout --from "$EXISTING_CHAT_ID" --description 'Verify rollout'
+"$ADD_EXISTING" rollout --from "$EXISTING_CHAT_ID" --description 'Verify rollout'
+"$FORK_AGENT" storage-second-review --from-agent storage-review --description 'Independent storage review'
+"$FORK_AGENT" rollout-copy --from "$EXISTING_CHAT_ID" --description 'Separate rollout investigation'
 "$REMOVE_AGENT" storage-review
 ```
 
 - A **label** identifies an agent within one manager's roster. New labels are case-sensitive, 1-64 ASCII letters/digits/dashes, and start with a letter or digit. Labels remain reserved after removal. Legacy labels containing dots or underscores remain usable.
 - A **profile** selects instructions and execution settings; it is not an address. Multiple agents can use the same profile under different labels.
 - A **description** records responsibility locally. `team describe LABEL --description TEXT` changes it without sending a message.
-- `recover-agent LABEL --from CHAT_ID` registers an existing chat. `team recover LABEL` instead repairs an uncertain launch by its saved tag; it never starts new work.
-- `team onboard LABEL` explicitly resends unconfirmed import reply instructions after the manager checks delivery evidence. Ordinary messages never do this implicitly.
+- `add-existing LABEL --from CHAT_ID` registers an existing chat and sets this manager as its delegation parent, replacing any previous delegation parent. Already-delegated chats, forks, and handoff continuations are accepted; immutable lineage is preserved. `team recover LABEL` instead repairs an uncertain fresh launch by its saved tag; it never creates another chat.
+- `fork-agent LABEL (--from-agent LABEL|--from CHAT_ID)` copies source history/settings into a new delegated roster member. Optional `--stdin` supplies a new task; without one, reply onboarding tells it to await an assignment. No profile is applied.
+- `team discover [--json]` lists direct delegated children absent from the active roster, distinguishing unregistered chats, removed records, and unresolved launches. It never registers, restores, reparents, or messages chats.
+- `team onboard LABEL` explicitly resends unconfirmed import reply instructions or fork onboarding/task after the manager checks delivery evidence. Ordinary messages never do this implicitly.
 - `reply=true|false` is a per-profile default, enabled when omitted. `--enable-reply` or `--disable-reply` overrides it on add. Import uses no profile, defaults to enabled replies, and accepts the same flags; disabling replies skips onboarding entirely.
 
 Each manager has its own config copy. Profile commands manage future agent types without changing other managers or already-running agents:
@@ -105,9 +110,9 @@ Profiles opt in with `one-shot=true`, default false. Profile commands expose `--
 
 `startMember()` validates the native spec, executable, local project, and prompt before reserving the label. A routed Garcon selection cannot be inherited into native execution. The saved record has a run UUID but no invented Garcon chat, tag, or turn receipt; its context explicitly identifies launcher-host/native-CLI execution. It remains an active roster member after completion, and the label is never freed.
 
-`startOneShot()` writes private request/run files, installs an optional progress reply script, saves the roster reservation, and detaches a worker under a per-run `flock`. The worker tolerates brief lock probes while claiming the run, then records its claim before invoking a native process. Startup waits only for that claim, not completion. A launch that cannot be confirmed remains reserved and must never be relaunched. Native execution happens in an opaque run directory, with the project path supplied as task context. Role/COMMON instructions become native system/policy input; the assignment remains ordinary prompt input. The worker never rewrites the roster, so concurrent profile or description edits are not overwritten.
+`startOneShot()` writes private request/run files, installs an optional progress reply script, saves the roster reservation, and detaches a worker under a per-run `flock`. The worker tolerates brief lock probes while claiming the run, then records its claim before invoking a native process. Startup waits only for that claim, not completion. A launch that cannot be confirmed remains reserved and must never be relaunched. Native execution happens in an opaque run directory, with the project path supplied as task context. Role/COMMON instructions use native system/policy input where supported; Antigravity print receives them before the assignment in its single stdin message. The worker never rewrites the roster, so concurrent profile or description edits are not overwritten.
 
-Native adapters use Codex's last-message file (with event fallback), Claude/Pi print output, and an identity-validated OpenCode export's final completed assistant message. Pi and OpenCode discard enclosing session environment variables; Codex skill discovery skips dangling symlinks. Logs and the full response remain private local artifacts. After storing success or failure, the worker makes one styled, journaled callback attempt. `reply=false` suppresses only the optional progress/question launcher, which otherwise requires both a running phase and a held worker lock; final delivery is unconditional. Oversized or NUL-bearing responses produce a bounded notification pointing to the retained full result rather than being silently truncated or resent in pieces.
+Native adapters use Codex's last-message file (with event fallback), Claude/Pi print output, Antigravity's terminal print result, and an identity-validated OpenCode export's final completed assistant message. Antigravity works with the transparent CCP print launcher or standalone `agy`; it does not retry through another account or open ACP. Pi and OpenCode discard enclosing session environment variables; Codex skill discovery skips dangling symlinks. Logs and the full response remain private local artifacts. After storing success or failure, the worker makes one styled, journaled callback attempt. `reply=false` suppresses only the optional progress/question launcher, which otherwise requires both a running phase and a held worker lock; final delivery is unconditional. Oversized or NUL-bearing responses produce a bounded notification pointing to the retained full result rather than being silently truncated or resent in pieces.
 
 `wait-agent LABEL` waits without the roster lock. Garcon mode polls a complete identity-matching status snapshot for no processing, queue entries, steering entry, or pause. One-shot mode waits until both native execution and the callback attempt have settled and the worker releases its run lock. A fresh read after acquiring the free lock avoids mistaking a stale pre-completion snapshot for a dead worker. A released lock with nonterminal run state means unresolved execution, not idle or permission to restart. `--timeout-ms` bounds waiting without terminating anything; idleness is a point-in-time observation, not proof of successful work.
 
@@ -116,6 +121,30 @@ One-shots support local `status`, final-response `export`, and `wait` (the same 
 Unresolved one-shot removal records `retirementReason: "unresolved"` for diagnostics, without enabling Garcon tag recovery. Repeating removal of any already-removed one-shot, with or without `--unresolved`, is a no-op: it neither rechecks execution nor asserts completion. Use `status` or `wait-agent` to inspect the outcome.
 
 The optional idle-wait timeout bounds repeated checks; an in-flight Garcon status request retains the CLI's own request timeout. It does not cancel a native process, a Garcon turn, or a callback already being submitted.
+
+## Fork Workflow
+
+`fork-agent` accepts one source selector, a new label, and `--description`. It also accepts `--stdin`, the reply flags, and explicit `--allow-handoff-fork` consent. The source may be a rostered or unrostered Garcon chat, including a removed roster member with a known ID, but not an unresolved member, a native one-shot, or this manager's own chat. Self-forking would copy manager-only instructions and launchers. Source metadata/settings and local membership are not changed. The server copies source history and current execution settings; Manager does not apply profiles or common instructions.
+
+`forkAgent()` validates arguments, combined prompt size, and executor compatibility before reserving a pending entry. It creates a private UUID-named journal in the team's `forks/` directory, then calls bare `fork SOURCE --json`. No task is submitted during creation. Schema-2 confirmation must identify a different target, no delegation parent, and valid fork lineage from the requested source. The result and diagnostics are journaled before the target and lineage are saved in the roster. A confirmed fork is retained even if the CLI exits nonzero.
+
+`finishFork()` first reads the creation journal, recovering any confirmed identity and watermark not saved to the roster. Missing/invalid journals or conflicting identities fail closed. It then checks the exact target's current catalog lineage, duplicate membership, delegation parent (null or this manager only), and reply-executor compatibility, persists the target identity, sets its delegation parent, then saves active membership. Failures in these checks retain recovery guidance and never submit a prompt. Reply tokens are fresh; pending fork launchers cannot submit reports. Unlike `fork-async`, this sequence never intentionally starts a new turn before local registration, but creation/parentage/registration are separate operations rather than a transaction.
+
+```mermaid
+flowchart LR
+    V[Validate] --> R[Reserve label and journal]
+    R --> F[Bare fork]
+    F --> I[Persist fork identity]
+    I --> P[Set delegation parent]
+    P --> A[Save active membership]
+    A --> O[Optional onboarding and task]
+```
+
+Failures retain the reservation and any confirmed target. `team recover LABEL` finishes a fork known to the roster or creation journal without creating another chat. Neither explicit selection nor catalog evidence can override its confirmed ID or watermark. Only when neither record confirms identity does recovery require explicit `--from FORK_CHAT_ID` after inspection of the journal (including CLI target-ID diagnostics) and `source:` catalog. It validates lineage but relies on the operator to identify the intended fork; there is no unique operation tag or caller-selected target ID in the bare CLI fork interface. Recovery refuses foreign/unknown delegation parents, unlike intentional `add-existing` imports. Source lineage alone is never used to auto-select a candidate. Inherited tags are not fork recovery evidence. The existing tag-based fresh-start recovery still requires null lineage.
+
+Onboarding supersedes copied reporting instructions and installs the new reply route. `--disable-reply` with a task still sends that task and explicitly rejects inherited routes; with no task it sends no prompt. With replies but no task it asks the fork to await an assignment. The saved task is cleared after confirmed delivery. An uncertain delivery remains active with `onboarding: pending`; `team onboard` explicitly resends the task as well as the instructions. Restoration through `add-existing` rotates reply configuration, clears any old fork task, and persists `fork.restored`. Restoration onboarding and its retries preserve only work assigned to this fork and update reporting, never steering a busy fork to wait or resending the initial task. The copied-history disclaimer is always included, even when a restored fork never received initial onboarding. Copied instructions and same-user access to old launchers are not a security boundary.
+
+Unresolved fork removal with `--unresolved` only hides the reservation and disables replies. It does not assert absence or idleness, stop work, delete the chat, or clear its parent. Recovery remains possible even after that removal. Registration failures may leave an undelegated fork, which `team discover` cannot see until parentage is set; use the retained target or source catalog instead. Busy-source/native-fork policy is enforced by Garcon. A new attempt after a refusal requires verification of a definitive rejection with no created chat, explicit local removal of the reservation, and a new label. Neither an ambiguous transport error nor catalog absence alone establishes that condition. Frozen-ledger fallback is never silently enabled, and historical-message forks are not exposed by this command.
 
 ## Prompt Boundaries
 
@@ -139,7 +168,7 @@ REPORT
 
 The actual path is generated, shell-quoted, and embedded by `reportingInstructions()`. Agents should not reconstruct it. They supply only the body; the launcher determines the manager and adds attribution.
 
-`recoverAgent()` does not apply a profile or COMMON to an existing chat. With replies enabled, it sends responsibility and reply instructions while explicitly retaining the chat's current task and settings. With `--disable-reply`, it sends nothing.
+`addExisting()` does not apply a profile or COMMON to an existing chat. With replies enabled, it sends responsibility and reply instructions while explicitly retaining the chat's current task and settings. With `--disable-reply`, it sends nothing.
 
 `omit-common` and `reply` are independent profile settings. Invocation flags `--enable-reply` / `--disable-reply` override the latter for one addition. They do not rewrite custom profile text, override workspace permissions, or remove instructions already present in an existing chat.
 
@@ -165,7 +194,13 @@ The launcher path is computed while assembling the prompt, but the executable is
 
 This ordering prevents duplicate starts after a lost response and makes the reply launcher available immediately. A child may reply before its start receipt reaches the manager.
 
-For existing-chat registration, `recoverAgent()` verifies identity, duplicate membership, unresolved-launch tags, and executor compatibility first. It then installs the reply launcher and saves registration before sending onboarding through `onboardMember()`. A failed onboarding submission does not undo registration: `onboarding: "pending"` remains visible until an accepted receipt is recorded. Repeating registration is not an onboarding retry mechanism.
+For existing-chat registration and restoration, `addExisting()` verifies identity, duplicate membership, unresolved-launch tags, and reply-executor compatibility first. It prepares the reply launcher, then calls the pinned `set-parent CHILD MANAGER --json` and validates the returned child ID, `parentChatId`, success, and change flag. Garcon enforces self-parenting and delegation-cycle refusal atomically; no extra parent preflight lookup is needed. Fork/handoff lineage is independent and immutable, so imports can set delegation without changing the source or transcript watermark. Setting the same delegation parent succeeds with `changed: false`; another delegation parent is replaced. This applies even with `--disable-reply` and across executors. It changes future delegated control eligibility and sidebar nesting, not execution settings, tags, transcripts, lineage, or an already-admitted result recipient. Other managers' local rosters and reply launchers are not rewritten.
+
+Only after parent confirmation does registration save locally, then send onboarding through `onboardMember()`. Parent failures leave the roster unchanged and send no prompt; a lost confirmation may still mean parentage changed. There is no automatic retry or compensating parent rollback. Inspect parent metadata before explicitly retrying registration. A failed local save after confirmation also leaves the remote parent set without sending onboarding. Reply launchers prepared before a failed registration remain unauthorized because their token was never saved. Independent delegation/lineage requires the matching CLI, controller, and forwarding executors (introduced in executor protocol revision 45); upgrade Garcon components together.
+
+The manager accepts CLI automation envelope schemas 1 and 2, but unknown versions never prove acceptance. Schema 2 fresh starts and tagged recovery require the manager's `parentChatId` and `lineage: null`; schema 1 uses the legacy delegation relationship. A fork/handoff cannot satisfy recovery of a fresh start merely by sharing its tag. Legacy `set-parent` responses and catalog `parentRelation` fields remain readable for older deployments, whose server may still refuse fork/handoff reassignment. Legacy fork/handoff catalog links represent ancestry, not delegation, and are excluded from discovery. Old delegation records cannot reveal snapshot lineage that Garcon never recorded.
+
+A failed onboarding submission does not undo registration or parentage: `onboarding: "pending"` remains visible until an accepted receipt is recorded. Repeating registration is not an onboarding retry mechanism. Existing active roster entries are not automatically reparented by setup.
 
 `team onboard LABEL` uses that same helper for an active reply-enabled import with unconfirmed onboarding. The manager must inspect the transcript and journal before deciding that resending is warranted. The command sends only the current responsibility and existing reply instructions, keeps the token, and updates `onboarding` and `lastTurnId` after journaled acceptance. It does not silently resend a task. A failed attempt stays unconfirmed; ordinary `team message` neither prepends onboarding nor clears the marker. If earlier delivery is already evident, leave the marker unconfirmed rather than resend solely to clear it.
 
@@ -185,7 +220,7 @@ Restoration preserves the original label and history, clears the removal reason,
       INSTRUCTIONS.md
       team
       add-agent
-      recover-agent
+      add-existing
       remove-agent
       wait-agent
       garcon-cli
@@ -207,11 +242,15 @@ Restoration preserves the original label and history, clears the removal reason,
 
 Normal lifecycle, profile-mutation, and manager-message commands run under a nonblocking per-team `flock`. Contention exits with code 75 before mutation. State and config writes use a same-directory temporary file followed by rename. State files and journals are private; generated executables and directories are owner-only. Symlink and ownership checks protect the relevant paths.
 
-Replies bypass the roster lock and write only their own UUID-named delivery journal. This avoids blocking an immediate reply behind the `add-agent` process waiting for its start receipt. Label-based status/export/wait and raw CLI passthrough also bypass the roster lock. They do not mutate membership.
+Replies bypass the roster lock and write only their own UUID-named delivery journal. This avoids blocking an immediate reply behind the `add-agent` process waiting for its start receipt. Label-based status/export/wait, discovery, and raw CLI passthrough also bypass the roster lock. They do not mutate membership.
 
-Removal marks a member `retired` internally, displayed as `removed` in the text roster. Its token then fails reply authorization, even if the executable still exists. A reply already being submitted may finish. Removal never deletes the chat or transcript, and busy, queued, paused, or uncertain active chats cannot be removed through the ordinary path.
+`discover()` paginates the pinned `chats --filter parent:MANAGER_ID` catalog, validates page progression and child metadata, and keeps direct delegation relationships regardless of fork/handoff origin. It deduplicates chat IDs across pages and compares against all retained roster records by chat ID or unresolved-launch tag. Active members are omitted, including imports with unconfirmed onboarding. JSON returns `{ chatId, chats }`; each child has `chatId`, `title`, `executorId`, `isArchived`, `isProcessing`, `lineage` (null or `{ kind, sourceChatId, transcriptViewId, ordinal }`), `rosterStatus` (`unregistered`, `removed`, or `unresolved`), and matching `labels`. Text shows lineage kind and source alongside the chat. Multiple labels remain visible rather than guessing a recovery target. No reply tokens are exposed. Any failed page aborts without printing partial results.
 
-Unconfirmed import onboarding also blocks ordinary removal. An explicit `--unresolved` removes that entry locally without a tag lookup or a launch-recovery marker: it disables replies but does not cancel delivery or work. Restore it using `recover-agent` with the original label and known chat ID, not `team recover`. This is distinct from an unresolved launch, whose tag must remain recoverable.
+Discovery is best-effort across a changing catalog and a local roster snapshot, not an atomic reconciliation. It includes archived and cross-executor children, but cannot find native one-shots or reconstruct lost local labels, descriptions, or reply configuration. Import and recovery recheck their own admission rules when explicitly invoked; discovery never resurrects removed records or sends onboarding.
+
+Removal marks a member `retired` internally, displayed as `removed` in the text roster. Its token then fails reply authorization, even if the executable still exists. A reply already being submitted may finish. Removal never deletes the chat or transcript or clears server parentage, and busy, queued, paused, or uncertain active chats cannot be removed through the ordinary path.
+
+Unconfirmed import onboarding also blocks ordinary removal. An explicit `--unresolved` removes that entry locally without a tag lookup or a launch-recovery marker: it disables replies but does not cancel delivery or work. Restore it using `add-existing` with the original label and known chat ID, not `team recover`. This is distinct from an unresolved launch, whose tag must remain recoverable.
 
 Local state is not synced between hosts or restored from Garcon automatically. Setup regenerates launchers but preserves state and connection authority; it does not re-prompt old agents or retrofit reply tokens into existing records.
 
@@ -251,7 +290,7 @@ Multiline stdin prompts are stored in new private files, then referenced through
 
 Reply-enabled imports must be on the manager's executor. Cross-executor imports require `--disable-reply`; the skill does not deploy executables remotely. Same-executor filesystem access and network permissions still apply. A launcher cannot bypass an agent sandbox that prevents accessing the CLI or contacting Garcon.
 
-Existing state keeps the `retired` and `retirementReason` field names for compatibility. Setup removes the obsolete `add-headcount` launcher. New agent labels use the narrower letters/digits/dashes grammar without renaming historical entries or changing profile/alias naming rules.
+Existing state keeps the `retired` and `retirementReason` field names for compatibility. `add-existing` replaces `recover-agent` with no deprecated alias. Rerun setup to install the new launcher and remove the obsolete `recover-agent` and `add-headcount` launchers without changing the roster. New agent labels use the narrower letters/digits/dashes grammar without renaming historical entries or changing profile/alias naming rules.
 
 ## Verification
 

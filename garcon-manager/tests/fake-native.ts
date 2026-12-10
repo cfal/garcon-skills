@@ -10,7 +10,7 @@ await appendFile(path.join(root, 'native-calls.jsonl'), JSON.stringify({ agent, 
   depth: process.env.GARCON_AMP_SPECIALIST_DEPTH, anthropic: process.env.ANTHROPIC_API_KEY,
   nested: Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PI_|OPENCODE_SESSION_ID$|OPENCODE_PURE$)/.test(key))),
   configPath: process.env.OPENCODE_CONFIG,
-  config: process.env.OPENCODE_CONFIG_CONTENT }) + '\n');
+  config: process.env.OPENCODE_CONFIG_CONTENT, autoUpdate: process.env.AGY_CLI_DISABLE_AUTO_UPDATE }) + '\n');
 if (args[0] === 'mcp') {
   console.log('[{"name":"test-server"}]');
   process.exit(0);
@@ -32,6 +32,12 @@ if (agent === 'codex') {
       parts: [{ type: 'text', text: 'Not final evidence', synthetic: true }, { type: 'text', text }] },
   ] }));
   else console.log(JSON.stringify({ sessionID: settings.nativeBadSession ? 'bad' : 'ses_test', type: 'text' }));
+} else if (agent === 'agy') {
+  if (settings.agyStream !== undefined) process.stdout.write(settings.agyStream);
+  else {
+    console.log(JSON.stringify({ event: 'step_update', step_update: { text: 'not the final response' } }));
+    console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: text, num_turns: 1 } }));
+  }
 } else console.log(settings.nativeMissingFinal ? '' : text);
 if (!setup && settings.nativeFinalGate) {
   for (let i = 0; i < 200 && !await Bun.file(path.join(root, 'release-native')).exists(); i++) await Bun.sleep(10);
