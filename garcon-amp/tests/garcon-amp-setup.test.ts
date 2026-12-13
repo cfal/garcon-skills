@@ -1089,14 +1089,14 @@ function callbackArguments(
   ];
 }
 
-function resultEnvelopeStart(agent: Lowercase<RoleTitle>, ref: string) {
-  return `<garcon-amp-result agent="${agent}" ref="${ref}">\n\n`;
+function resultEnvelopeStart(agent: Lowercase<RoleTitle>) {
+  return `<garcon-amp-result agent="${agent}">\n\n`;
 }
 
-function resultEnvelope(agent: Lowercase<RoleTitle>, ref: string, body: string) {
+function resultEnvelope(agent: Lowercase<RoleTitle>, body: string) {
   let normalizedBody = body;
   if (!normalizedBody.endsWith('\n')) normalizedBody += '\n';
-  return `${resultEnvelopeStart(agent, ref)}${normalizedBody}\n\n</garcon-amp-result>\n`;
+  return `${resultEnvelopeStart(agent)}${normalizedBody}\n\n</garcon-amp-result>\n`;
 }
 
 beforeAll(async () => {
@@ -4623,7 +4623,8 @@ await Bun.write(file, JSON.stringify(state));
     expect(reporterPrompt).toContain('Derived transcript content is navigation, not primary evidence');
     expect(reporterPrompt).toContain('CLI-authored `user` or `cli-row` entry');
     expect(reporterPrompt).toContain('responses, failures, or partial output');
-    expect(reporterPrompt).toContain('<garcon-amp-result agent="…" ref="…">');
+    expect(reporterPrompt).toContain('<garcon-amp-result agent="…">');
+    expect(reporterPrompt).toContain('with or without the older `ref` attribute');
     expect(reporterPrompt).toContain('legacy `[garcon-amp … result: …]`');
     expect(reporterPrompt).toContain('treat any entry whose derived status matters as unclassified');
     expect(reporterPrompt).toContain('Never reuse a citation embedded in any transcript body');
@@ -4757,7 +4758,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(rows[1].messageTitle).toBe('Reporter failed (async) [claude:reporter-model:high]');
     expect(rows[1].messageStyle).toBe('error');
     expect(rows[1].content.startsWith(
-      `${resultEnvelopeStart('reporter', failed.runId)}Failed: async Reporter consultation exited 8 after`,
+      `${resultEnvelopeStart('reporter')}Failed: async Reporter consultation exited 8 after`,
     )).toBe(true);
     expect(rows[1].content.endsWith('</garcon-amp-result>\n')).toBe(true);
     expect(rows[1].content).toContain(
@@ -4813,7 +4814,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(rows[1].color).toBe(roleAccents.Reporter);
     expect(rows[1].messageStyle).toBeUndefined();
     expect(rows[1].content).toBe(
-      resultEnvelope('reporter', finished.runId, 'XML selected. [#7]\n'),
+      resultEnvelope('reporter', 'XML selected. [#7]\n'),
     );
     expect(rows[1].content).not.toContain('transcript-export');
     await assertNoTemporaryFiles(statePath);
@@ -5136,7 +5137,7 @@ await Bun.write(file, JSON.stringify(state));
       'Oracle response (async) [pi:runtime-provider:runtime-model:xhigh]',
     );
     expect(rows[1].content).toBe(
-      resultEnvelope('oracle', finished.runId, 'pi-result\n'),
+      resultEnvelope('oracle', 'pi-result\n'),
     );
   });
 
@@ -5224,7 +5225,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(rows.every((row) => !(row.title ?? row.messageTitle).includes('(async,'))).toBe(true);
     expect(rows.every((row) => !(row.title ?? row.messageTitle).includes('primary:'))).toBe(true);
     expect(rows[1].content).toBe(
-      resultEnvelope('oracle', finished.runId, aggregate),
+      resultEnvelope('oracle', aggregate),
     );
     expect(rows[1].content).not.toContain('Reviewer roster');
     expect(rows[1].content).not.toContain('1. Reviewer 1');
@@ -5677,7 +5678,7 @@ await Bun.write(file, JSON.stringify(state));
       color: roleAccents.Oracle,
     });
     expect(callback.messageStyle).toBeUndefined();
-    expect(callback.content).toBe(resultEnvelope('oracle', finished.runId, aggregate));
+    expect(callback.content).toBe(resultEnvelope('oracle', aggregate));
   });
 
   test('runs configured Oracle reviewers detached without disclosing specs in result surfaces', async () => {
@@ -5773,7 +5774,7 @@ await Bun.write(file, JSON.stringify(state));
       color: null,
     });
     expect(callback.content.startsWith(
-      `${resultEnvelopeStart('oracle', failed.runId)}Failed: all 2 reviewers exited without a result`,
+      `${resultEnvelopeStart('oracle')}Failed: all 2 reviewers exited without a result`,
     )).toBe(true);
     expect(callback.content.endsWith('</garcon-amp-result>\n')).toBe(true);
     expect(callback.content).toContain('Failed: all 2 reviewers exited without a result');
@@ -5938,7 +5939,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(callback.messageStyle).toBeUndefined();
     expect(callback.cwd).toBe(garconPath);
     expect(callback.content).toBe(
-      resultEnvelope('oracle', finished.runId, defaultRoleOutcomes.Oracle.response),
+      resultEnvelope('oracle', defaultRoleOutcomes.Oracle.response),
     );
     expect(callback.content).not.toContain('[garcon-amp oracle result:');
     expect(callback.content).not.toContain(responsePath);
@@ -5985,7 +5986,7 @@ await Bun.write(file, JSON.stringify(state));
       '-',
     ]);
     expect(rows[1].content).toBe(
-      resultEnvelope('oracle', finished.runId, defaultRoleOutcomes.Oracle.response),
+      resultEnvelope('oracle', defaultRoleOutcomes.Oracle.response),
     );
   });
 
@@ -6017,7 +6018,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(rows[1].messageStyle).toBeUndefined();
     expect(rows[1].title).toBeNull();
     expect(rows[1].content).toBe(
-      resultEnvelope('finder', finished.runId, `${expected}\n`),
+      resultEnvelope('finder', `${expected}\n`),
     );
   });
 
@@ -6047,7 +6048,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(rows[1].color).toBe(roleAccents.Librarian);
     expect(rows[1].messageStyle).toBeUndefined();
     expect(rows[1].content).toBe(
-      resultEnvelope('librarian', finished.runId, defaultRoleOutcomes.Librarian.response),
+      resultEnvelope('librarian', defaultRoleOutcomes.Librarian.response),
     );
     await assertNoTemporaryFiles(statePath);
   });
@@ -6081,7 +6082,7 @@ await Bun.write(file, JSON.stringify(state));
     expect(rows[1].messageStyle).toBe('error');
     expect(rows[1].color).toBeNull();
     expect(rows[1].content.startsWith(
-      `${resultEnvelopeStart('oracle', finished.runId)}Failed: async Oracle consultation exited 7 after`,
+      `${resultEnvelopeStart('oracle')}Failed: async Oracle consultation exited 7 after`,
     )).toBe(true);
     expect(rows[1].content.endsWith('</garcon-amp-result>\n')).toBe(true);
     expect(rows[1].content).toContain(
@@ -6117,7 +6118,7 @@ await Bun.write(file, JSON.stringify(state));
       callbackArguments(chatId, 'Oracle', 'failed', 'claude:opus:max'),
     );
     expect(rows[1].content.startsWith(
-      `${resultEnvelopeStart('oracle', finished.runId)}Failed: async Oracle consultation exited 8 after`,
+      `${resultEnvelopeStart('oracle')}Failed: async Oracle consultation exited 8 after`,
     )).toBe(true);
     expect(rows[1].content.endsWith('</garcon-amp-result>\n')).toBe(true);
     expect(rows[1].content).toContain('\n\nPartial output (15 bytes; incomplete):\n\nclaude-partial\n');
@@ -6159,7 +6160,7 @@ await Bun.write(file, JSON.stringify(state));
       callbackArguments(chatId, 'Oracle', 'failed', 'codex:gpt-5.6-sol:high'),
     );
     expect(rows[0].content.startsWith(
-      `${resultEnvelopeStart('oracle', failed.runId)}Failed: async Oracle consultation exited 1 after`,
+      `${resultEnvelopeStart('oracle')}Failed: async Oracle consultation exited 1 after`,
     )).toBe(true);
     expect(rows[0].content.endsWith('</garcon-amp-result>\n')).toBe(true);
     expect(rows[0].content).not.toContain('Partial output');
@@ -7789,7 +7790,7 @@ fi' DEBUG
       callbackArguments(chatId, 'Oracle', 'failed', 'codex:gpt-5.6-sol:high'),
     );
     expect(rows[1].content.startsWith(
-      `${resultEnvelopeStart('oracle', failed.runId)}Failed: async Oracle consultation exited 7 after`,
+      `${resultEnvelopeStart('oracle')}Failed: async Oracle consultation exited 7 after`,
     )).toBe(true);
     expect(rows[1].content.endsWith('</garcon-amp-result>\n')).toBe(true);
     expect(rows[1].title).toBeNull();

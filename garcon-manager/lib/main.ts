@@ -18,7 +18,7 @@ Generated chat-scoped launchers:
   add-existing LABEL --from CHAT_ID --description TEXT [--enable-reply|--disable-reply]
   fork-agent LABEL (--from-agent LABEL|--from CHAT_ID) --description TEXT [--stdin]
                    [--enable-reply|--disable-reply] [--allow-handoff-fork]
-  remove-agent LABEL [--unresolved]
+  remove-agent LABEL [--force]
   wait-agent LABEL [--timeout-ms N]
   team message LABEL --stdin
   team onboard LABEL
@@ -41,12 +41,15 @@ New profiles default to spec=inherit. Profile changes affect future additions on
 add-agent starts a Garcon child or an async native harness for one-shot profiles.
 wait-agent waits for current idleness; team wait waits for a recorded Garcon turn.
 add-existing sets this manager as an existing chat's delegation parent, replacing any previous delegation parent.
+It unarchives an archived chat only if this manager is unarchived.
 Fork/handoff lineage is preserved. Reply instructions are sent unless --disable-reply.
 fork-agent copies source history/settings, then delegates and registers the fork before messaging.
 Without --stdin, fork onboarding waits for a new task; no profile is applied.
 message and reply use resume-async --allow-steer; acceptance is not completion.
 onboard explicitly resends unconfirmed import instructions or fork onboarding/task; inspect delivery evidence first.
-remove-agent removes a member with no visible running/queued work, preserving its chat.
+remove-agent archives an idle Garcon chat before removing the member.
+--force allows busy chats and unconfirmed onboarding. Work can continue after archiving.
+Unresolved launches require --force. Live native one-shots cannot be removed.
 recover locates an uncertain fresh start by tag or finishes a reserved fork's registration and onboarding.
 Recovery never creates another chat; --from explicitly identifies only an unresolved fork.
 discover lists unregistered, removed, or unresolved delegated children without changing or messaging them.
@@ -407,14 +410,13 @@ in this chat rather than finding another messaging route.
 Do not automatically acknowledge messages or retry an uncertain delivery.`;
 }
 
-function messageBody(body: string, replyLabel?: string, reference?: string): string {
+function messageBody(body: string, replyLabel?: string): string {
   if (!body.trim() || Buffer.byteLength(body) > 61_440 || body.includes('\0')) {
     throw new Error('message must be nonblank, contain no NUL, and be at most 61,440 UTF-8 bytes');
   }
   const tag = replyLabel ? 'garcon-manager-reply' : 'garcon-manager-message';
   const sender = replyLabel ? ` agent="${replyLabel}"` : '';
-  const ref = reference ? ` ref="${reference}"` : '';
-  return `<${tag}${sender}${ref}>\n${body.trim()}\n</${tag}>\n`;
+  return `<${tag}${sender}>\n${body.trim()}\n</${tag}>\n`;
 }
 
 function presentation(replyLabel?: string): string[] {
@@ -424,7 +426,7 @@ function presentation(replyLabel?: string): string[] {
 
 async function sendMessage(stateFile: string, state: State, member: Member, body: string, reply = false) {
   const reference = crypto.randomUUID();
-  const content = messageBody(body, reply ? member.label : undefined, reference);
+  const content = messageBody(body, reply ? member.label : undefined);
   const target = reply ? state.chatId : member.chatId!;
   const dir = path.join(path.dirname(stateFile), 'messages');
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -549,7 +551,7 @@ async function observeOneShot(stateFile: string, member: Member, run: OneShotRun
 }
 
 function unresolvedOneShot(stateFile: string, member: Member): Error {
-  return new Error(`one-shot outcome unresolved; inspect ${oneShotDir(stateFile, member)}; never relaunch or reuse the label. remove-agent --unresolved only hides the record and disables progress replies; it does not stop work`);
+  return new Error(`one-shot outcome unresolved; inspect ${oneShotDir(stateFile, member)}; never relaunch or reuse the label. remove-agent ${member.label} --force only hides the record and disables progress replies; it does not stop work`);
 }
 
 async function waitAgent(stateFile: string, member: Member, timeout?: number) {
@@ -713,6 +715,7 @@ Discovery never restores or onboards agents. Choose labels for unregistered chat
 Update: team describe LABEL --description 'Current responsibility and task'
 Import: add-existing LABEL --from CHAT_ID --description 'Current responsibility and task' [--enable-reply|--disable-reply]
 Registration sets this manager as the delegation parent, replacing any previous delegation parent.
+Imports and restorations unarchive archived chats only if this manager is unarchived.
 Fork/handoff lineage is preserved. --disable-reply skips instructions, not the parent change.
 Fork: fork-agent LABEL (--from-agent LABEL|--from CHAT_ID) --description TEXT [--stdin]
 [--enable-reply|--disable-reply] [--allow-handoff-fork]. Inherits source history/settings, not a profile.
@@ -720,14 +723,13 @@ Source is unchanged. The new fork is delegated and registered before onboarding 
 Without a task, onboarding waits for a new assignment. With neither replies nor a task, no prompt is sent.
 Fork labels and journals survive failures. Never repeat an uncertain fork; recover finishes registration only.
 Use team recover LABEL for a known fork ID, or after inspection team recover LABEL --from FORK_CHAT_ID.
-Remove: remove-agent LABEL (no visible running/queued work; never deletes the chat or clears parentage)
-For unresolved Garcon launches, remove-agent LABEL --unresolved hides the launch locally; its
-label/tag remain reserved and recover can find work that becomes visible later.
-For unresolved one-shots, --unresolved is allowed only after the worker releases its lock.
-It hides the record and disables progress replies, not work or final delivery. Inspect
-the run directory printed by team status; never reuse the label or blindly restart work.
-Unconfirmed import onboarding also requires --unresolved for removal; it disables
-replies without canceling delivery. Restore that chat with add-existing, not recover.
+Remove: remove-agent LABEL [--force] archives the chat, retaining its transcript and parentage.
+By default the chat must be idle. --force allows running, queued, or paused work and unconfirmed
+onboarding. It disables replies without stopping work or canceling delivery. Restore with add-existing.
+For unresolved launches, --force retains the reservation for team recover. Recover a matching tagged
+child before removal. A confirmed fork is archived. Without a confirmed chat, removal is local only.
+One-shots have no chat. --force allows unresolved outcomes only after the worker releases its lock.
+Progress replies are disabled but final delivery may still occur. Never reuse the label or blindly restart.
 Recover: team recover LABEL [--from FORK_CHAT_ID] (find an uncertain fresh start, or finish fork registration/onboarding; never create another chat)
 Use team message for follow-ups. The bound CLI remains available for transcript research.
 Reply-enabled agents receive a fixed manager reply launcher. Persistent chats must
@@ -923,50 +925,64 @@ async function checkForkExecutor(state: State, target: string, replies: boolean,
   return status.chat;
 }
 
+async function reservedForkTarget(stateFile: string, state: State, member: Member) {
+  const fork = member.fork!;
+  let target = member.chatId;
+  const journal = forkJournal(stateFile, member);
+  await privatePath(path.dirname(journal), true);
+  await privatePath(journal, false);
+  const record = JSON.parse(await readFile(journal, 'utf8'));
+  if (record?.label !== member.label || record.sourceChatId !== fork.sourceChatId
+    || !['pending', 'created', 'unresolved'].includes(record.status)) throw new Error('fork journal identity invalid');
+  let envelope: any;
+  try { envelope = JSON.parse(record.output); } catch {}
+  const confirmed = forkConfirmation(envelope, state, fork.sourceChatId);
+  if (record.status === 'created' && !confirmed) throw new Error('fork journal confirmation invalid');
+  // The journal can confirm creation even when the following roster save failed.
+  if (confirmed) {
+    if ((target && target !== confirmed.chatId) || (fork.lineage
+      && (fork.lineage.transcriptViewId !== confirmed.lineage.transcriptViewId || fork.lineage.ordinal !== confirmed.lineage.ordinal))) {
+      throw new Error('fork journal conflicts with reserved identity or lineage');
+    }
+    target = confirmed.chatId;
+    fork.lineage = confirmed.lineage;
+    member.acceptance = envelope;
+  }
+  return target;
+}
+
+async function verifiedFork(state: State, member: Member, target: string) {
+  const fork = member.fork!;
+  if (target === fork.sourceChatId || target === state.chatId) throw new Error('fork recovery target does not match the reserved fork');
+  if (state.members.some(other => other !== member && other.chatId === target)) {
+    throw new Error('fork chat already recorded under another label; reservation retained');
+  }
+  const result = await json(state, ['chats', '--filter', `id:${target}`, '--limit', '1']);
+  const child = result.chats?.[0];
+  if (!Array.isArray(result.chats) || result.chats.length !== 1 || result.page?.hasMore !== false
+    || child?.chatId !== target || Object.hasOwn(child, 'parentRelation')
+    || !validForkLineage(child.lineage, fork.sourceChatId)
+    || (fork.lineage && (child.lineage.transcriptViewId !== fork.lineage.transcriptViewId
+      || child.lineage.ordinal !== fork.lineage.ordinal))) {
+    throw new Error('fork recovery lineage mismatch or catalog uncertain; reservation retained');
+  }
+  if (child.parentChatId !== null && child.parentChatId !== state.chatId) {
+    throw new Error('fork delegation parent is foreign or unknown; recovery cannot take over another delegation');
+  }
+  return child;
+}
+
 async function finishFork(stateFile: string, state: State, member: Member, selected?: string) {
   const fork = member.fork!;
   let target = member.chatId;
   try {
-    const journal = forkJournal(stateFile, member);
-    await privatePath(path.dirname(journal), true);
-    await privatePath(journal, false);
-    const record = JSON.parse(await readFile(journal, 'utf8'));
-    if (record?.label !== member.label || record.sourceChatId !== fork.sourceChatId
-      || !['pending', 'created', 'unresolved'].includes(record.status)) throw new Error('fork journal identity invalid');
-    let envelope: any;
-    try { envelope = JSON.parse(record.output); } catch {}
-    const confirmed = forkConfirmation(envelope, state, fork.sourceChatId);
-    if (record.status === 'created' && !confirmed) throw new Error('fork journal confirmation invalid');
-    // The journal can confirm creation even when the following roster save failed.
-    if (confirmed) {
-      if ((target && target !== confirmed.chatId) || (fork.lineage
-        && (fork.lineage.transcriptViewId !== confirmed.lineage.transcriptViewId || fork.lineage.ordinal !== confirmed.lineage.ordinal))) {
-        throw new Error('fork journal conflicts with reserved identity or lineage');
-      }
-      target = confirmed.chatId;
-      fork.lineage = confirmed.lineage;
-      member.acceptance = envelope;
-    }
+    target = await reservedForkTarget(stateFile, state, member);
     if (selected && target && selected !== target) throw new Error('fork recovery target does not match the reserved fork');
     target ??= selected;
     if (!target) throw new Error(`fork identity unresolved; inspect the journal (including CLI target-ID diagnostics) and chats --filter "source:${fork.sourceChatId}" before selecting a target`);
-    if (target === fork.sourceChatId || target === state.chatId) throw new Error('fork recovery target does not match the reserved fork');
-    if (state.members.some(other => other !== member && other.chatId === target)) {
-      throw new Error('fork chat already recorded under another label; reservation retained');
-    }
-    const result = await json(state, ['chats', '--filter', `id:${target}`, '--limit', '1']);
-    const child = result.chats?.[0];
-    if (!Array.isArray(result.chats) || result.chats.length !== 1 || result.page?.hasMore !== false
-      || child?.chatId !== target || Object.hasOwn(child, 'parentRelation')
-      || !validForkLineage(child.lineage, fork.sourceChatId)
-      || (fork.lineage && (child.lineage.transcriptViewId !== fork.lineage.transcriptViewId
-        || child.lineage.ordinal !== fork.lineage.ordinal))) {
-      throw new Error('fork recovery lineage mismatch or catalog uncertain; reservation retained');
-    }
-    if (child.parentChatId !== null && child.parentChatId !== state.chatId) {
-      throw new Error('fork delegation parent is foreign or unknown; recovery cannot take over another delegation');
-    }
+    const child = await verifiedFork(state, member, target);
     await checkForkExecutor(state, target, Boolean(member.replyToken));
+    const unarchive = (member.status === 'retired' || child.isArchived === true) && await shouldUnarchive(state, target);
     member.chatId = target;
     fork.lineage = { kind: 'fork', sourceChatId: fork.sourceChatId,
       transcriptViewId: child.lineage.transcriptViewId, ordinal: child.lineage.ordinal };
@@ -974,12 +990,13 @@ async function finishFork(stateFile: string, state: State, member: Member, selec
     await save(stateFile, state);
     await installReply(stateFile, state, member);
     await setDelegationParent(state, target);
+    if (unarchive) await setArchived(state, target, false);
     member.status = 'active';
     delete member.retirementReason;
     if (member.replyToken || fork.task !== undefined) member.onboarding = 'pending';
     await save(stateFile, state);
   } catch (error) {
-    throw new Error(`fork reservation ${member.label}${target ? ` (${target})` : ''} retained; registration not confirmed: ${(error as Error).message}; no prompt sent. Inspect the journal/parentage and use team recover ${member.label} --from ${target ?? 'FORK_CHAT_ID'}; do not fork again while the outcome is unresolved`);
+    throw new Error(`fork reservation ${member.label}${target ? ` (${target})` : ''} retained; registration not confirmed: ${(error as Error).message}; no prompt sent. Inspect the journal, parentage and archive state and use team recover ${member.label} --from ${target ?? 'FORK_CHAT_ID'}; do not fork again while the outcome is unresolved`);
   }
   console.log(`Registered fork ${member.label} (${target}).`);
   if (member.onboarding !== 'pending') {
@@ -1033,9 +1050,28 @@ async function forkAgent(stateFile: string, state: State, label: string, source:
     await save(stateFile, state);
     if (result.code !== 0) console.error(`Fork confirmed despite CLI exit ${result.code}; do not repeat it.`);
   } catch (error) {
-    throw new Error(`fork outcome unresolved${member.chatId ? ` (${member.chatId})` : ''}: ${(error as Error).message}; label reserved; journal: ${journal}. Inspect that evidence before team recover ${label}${member.chatId ? ` --from ${member.chatId}` : ' [--from FORK_CHAT_ID]'}; do not retry an uncertain fork. Only after verifying a definitive refusal with no created chat may you remove-agent ${label} --unresolved and make an authorized new attempt under a new label`);
+    throw new Error(`fork outcome unresolved${member.chatId ? ` (${member.chatId})` : ''}: ${(error as Error).message}; label reserved; journal: ${journal}. Inspect that evidence before team recover ${label}${member.chatId ? ` --from ${member.chatId}` : ' [--from FORK_CHAT_ID]'}; do not retry an uncertain fork. Only after verifying a definitive refusal with no created chat may you remove-agent ${label} --force and make an authorized new attempt under a new label`);
   }
   await finishFork(stateFile, state, member);
+}
+
+async function shouldUnarchive(state: State, target: string): Promise<boolean> {
+  const result = await json(state, ['chats', '--filter', `id:${state.chatId}|${target}`, '--limit', '2']);
+  const chats = Array.isArray(result?.chats) ? result.chats : [];
+  const manager = chats.find((chat: any) => chat?.chatId === state.chatId);
+  const agent = chats.find((chat: any) => chat?.chatId === target);
+  if (chats.length !== 2 || result.page?.hasMore !== false
+    || typeof manager?.isArchived !== 'boolean' || typeof agent?.isArchived !== 'boolean') {
+    throw new Error('manager or agent archive state unavailable; registration refused');
+  }
+  return agent.isArchived && !manager.isArchived;
+}
+
+async function setArchived(state: State, target: string, archived: boolean) {
+  const action = archived ? 'archive' : 'unarchive';
+  const result = await json(state, [action, target]);
+  if (result?.success !== true || result.chatId !== target || result.isArchived !== archived
+    || typeof result.changed !== 'boolean') throw new Error(`invalid ${action} confirmation`);
 }
 
 async function addExisting(stateFile: string, state: State, label: string, target: string,
@@ -1068,6 +1104,7 @@ async function addExisting(stateFile: string, state: State, label: string, targe
     }
   }
 
+  const unarchive = await shouldUnarchive(state, target);
   const timestamp = new Date().toISOString();
   let member: Member;
   if (existing) {
@@ -1097,10 +1134,17 @@ async function addExisting(stateFile: string, state: State, label: string, targe
   } catch (error) {
     throw new Error(`delegation parent not confirmed: ${(error as Error).message}; local registration unchanged; no prompt sent. Inspect the chat parent before explicitly retrying add-existing`);
   }
+  if (unarchive) {
+    try {
+      await setArchived(state, target, false);
+    } catch (error) {
+      throw new Error(`delegation parent set, but unarchive not confirmed: ${(error as Error).message}; local registration unchanged; no prompt sent. Check the chat's archive state before retrying add-existing`);
+    }
+  }
   try {
     await save(stateFile, state);
   } catch (error) {
-    throw new Error(`delegation parent set, but local registration could not be saved: ${(error as Error).message}; no prompt sent. Inspect the roster and chat parent before explicitly retrying add-existing`);
+    throw new Error(`delegation parent set${unarchive ? ' and chat unarchived' : ''}, but local registration could not be saved: ${(error as Error).message}; no prompt sent. Inspect the roster, chat parent and archive state before explicitly retrying add-existing`);
   }
   if (!replies) {
     console.log(`Registered ${member.label}. No prompt sent; replies disabled.`);
@@ -1210,66 +1254,93 @@ async function discover(state: State) {
   });
 }
 
-async function removeAgent(stateFile: string, state: State, member: Member, allowUnresolved: boolean) {
-  const unresolved = isUnresolved(member);
-  if (allowUnresolved && !unresolved && !member.oneShot && member.onboarding !== 'pending') {
-    throw new Error('--unresolved applies only to unresolved launches or unconfirmed onboarding');
-  }
-
-  const label = member.label;
-  let message: string;
-  if (unresolved) {
-    if (!allowUnresolved) throw new Error('recover the unresolved start first, or explicitly remove-agent --unresolved without claiming completion');
-    if (!member.fork) {
-      const result = await json(state, ['chats', '--filter', `parent:${state.chatId} tag:${member.tag}`, '--limit', '2']);
-      if (result.page?.hasMore !== false || !Array.isArray(result.chats) || result.chats.length) {
-        throw new Error('matching work exists or lookup is uncertain; recover it before removal');
-      }
+async function archiveForRemoval(state: State, member: Member, force: boolean): Promise<boolean> {
+  const target = member.chatId;
+  if (!target || !idPattern.test(target) || target === state.chatId) throw new Error('invalid agent chat identity');
+  const observation = await run(state, ['status', target, '--messages', '0', '--json']);
+  if (observation.code !== 0) {
+    const result = await json(state, ['chats', '--filter', `id:${target}`, '--limit', '1']);
+    if (result.page?.hasMore !== false || !Array.isArray(result.chats) || result.chats.length) {
+      throw new Error('member status unavailable and absence is not confirmed; removal refused');
     }
-    member.retirementReason = 'unresolved';
-    message = member.fork
-      ? `Removed unresolved fork ${label} locally only. Chat, parentage, journal, and label retained; no work stopped. Use team recover later; do not fork again while creation is uncertain. An authorized new-label attempt requires a verified definitive refusal with no created chat.`
-      : `Removed unresolved launch ${label} locally only. Work may still appear; label/tag retained under roster --all. Use recover later, never relaunch.`;
-  } else if (member.status === 'retired') {
+    return false;
+  }
+  const status = JSON.parse(observation.output);
+  if (status.chat?.id !== target) throw new Error('member identity mismatch; removal refused');
+  const queue = status.control?.queue;
+  if (!force && (status.processingPhase !== null || !Array.isArray(queue?.entries)
+    || queue.entries.length || queue.steeringEntryId !== null || queue.pause !== null)) {
+    throw new Error('member is busy, queued, paused, or status is uncertain; wait or use --force to archive without stopping work');
+  }
+  if (member.fork && isUnresolved(member)) await verifiedFork(state, member, target);
+  try {
+    await setArchived(state, target, true);
+  } catch (error) {
+    throw new Error(`archive not confirmed: ${(error as Error).message}; roster unchanged. Check the chat's archive state before retrying remove-agent`);
+  }
+  return true;
+}
+
+async function removeAgent(stateFile: string, state: State, member: Member, force: boolean) {
+  const label = member.label;
+  if (member.status === 'retired') {
     console.log(`Already removed: ${label}`);
     return;
-  } else if (member.onboarding === 'pending') {
-    if (!allowUnresolved) throw new Error('onboarding is unconfirmed; inspect delivery evidence before team onboard, or explicitly remove-agent --unresolved');
-    message = `Removed ${label} locally with unconfirmed onboarding. Replies disabled; delivery and work may still occur. Restore with add-existing using the same label, not team recover.`;
-  } else if (member.status === 'rejected') {
+  }
+  let message: string;
+  let archived = false;
+  if (member.status === 'rejected') {
     message = `Removed rejected start: ${label}. No chat was accepted.`;
   } else if (member.oneShot) {
     const run = await readOneShot(stateFile, member);
     const observation = await observeOneShot(stateFile, member, run);
     if (observation === 'busy') throw new Error('one-shot agent is busy; wait-agent before removal');
-    if (observation === 'unresolved' && !allowUnresolved) throw unresolvedOneShot(stateFile, member);
-    if (observation === 'settled' && allowUnresolved) throw new Error('--unresolved requires an unresolved one-shot outcome');
+    if (observation === 'unresolved' && !force) throw unresolvedOneShot(stateFile, member);
     if (observation === 'unresolved') member.retirementReason = 'unresolved';
     message = observation === 'unresolved'
       ? `Removed ${label} locally with unresolved execution. Progress replies disabled; work and final delivery may still occur. Inspect ${oneShotDir(stateFile, member)}; label permanently reserved, never blindly restart work.`
       : `Removed ${label}. One-shot result and label retained.`;
   } else {
-    if (!member.chatId) throw new Error('recover the unresolved start before removing it');
-    const observation = await run(state, ['status', member.chatId, '--messages', '0', '--json']);
-    if (observation.code !== 0) {
-      const result = await json(state, ['chats', '--filter', `id:${member.chatId}`, '--limit', '1']);
-      if (result.page?.hasMore !== false || !Array.isArray(result.chats) || result.chats.length) {
-        throw new Error('member status unavailable and absence is not confirmed; removal refused');
+    const unresolved = isUnresolved(member);
+    if (unresolved) {
+      if (!force) throw new Error(`recover the unresolved start first, or explicitly remove-agent ${label} --force without claiming completion`);
+      if (member.fork) {
+        member.chatId = await reservedForkTarget(stateFile, state, member);
+      } else {
+        const result = await json(state, ['chats', '--filter', `parent:${state.chatId} tag:${member.tag}`, '--limit', '2']);
+        if (result.page?.hasMore !== false || !Array.isArray(result.chats) || result.chats.length) {
+          throw new Error('matching work exists or lookup is uncertain; recover it before removal');
+        }
       }
-      member.retirementReason = 'missing-chat';
-    } else {
-      const status = JSON.parse(observation.output);
-      if (status.chat?.id !== member.chatId || status.processingPhase !== null
-        || !Array.isArray(status.control?.queue?.entries) || status.control.queue.entries.length
-        || status.control.queue.steeringEntryId || status.control.queue.pause) {
-        throw new Error('member is busy, queued, paused, or status is uncertain; resolve work before removal');
-      }
+      member.retirementReason = 'unresolved';
     }
-    message = `Removed ${label}. ${member.retirementReason === 'missing-chat' ? 'Chat no longer exists; local record retained.' : 'Chat and transcript retained.'}`;
+    if (member.onboarding === 'pending' && !force) {
+      throw new Error(`onboarding is unconfirmed; inspect delivery evidence before team onboard, or explicitly remove-agent ${label} --force`);
+    }
+    if (member.chatId) {
+      archived = await archiveForRemoval(state, member, force);
+      if (!archived && !unresolved) member.retirementReason = 'missing-chat';
+      message = archived
+        ? `Removed ${label}. Chat archived, transcript retained.`
+        : `Removed ${label}. Chat no longer exists; local record retained.`;
+      if (force) message += ' Replies disabled. Work and delivery may continue.';
+      if (unresolved) message += ' Fork reservation retained for team recover.';
+    } else if (unresolved) {
+      message = member.fork
+        ? `Removed unresolved fork ${label} locally only. Journal and label retained. Use team recover later; do not fork again while creation is uncertain. An authorized new-label attempt requires a verified definitive refusal with no created chat.`
+        : `Removed unresolved launch ${label} locally only. Work may still appear; label/tag retained under roster --all. Use recover later, never relaunch.`;
+    } else {
+      throw new Error('recover the unresolved start before removing it');
+    }
   }
   member.status = 'retired';
   member.updatedAt = new Date().toISOString();
-  await save(stateFile, state);
+  try {
+    await save(stateFile, state);
+  } catch (error) {
+    if (!archived) throw error;
+    throw new Error(`chat archived, but local removal could not be saved: ${(error as Error).message}. Inspect the roster before retrying remove-agent`);
+  }
   console.log(message);
 }
 
@@ -1301,7 +1372,7 @@ export async function main(argv: string[], locked = false) {
       spec: { type: 'string' }, 'prompt-file': { type: 'string' },
       'omit-common': { type: 'boolean' }, 'include-common': { type: 'boolean' },
       'one-shot': { type: 'boolean' }, persistent: { type: 'boolean' }, 'timeout-ms': { type: 'string' },
-      all: { type: 'boolean' }, json: { type: 'boolean' }, unresolved: { type: 'boolean' },
+      all: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean' },
     } });
     if (values.help) {
       console.log(help);
@@ -1314,7 +1385,7 @@ export async function main(argv: string[], locked = false) {
     const allowed: Record<string, string[]> = {
       init: ['config-dir', 'runtime', 'garcon-path'],
       'add-agent': ['description', 'profile', 'stdin', 'enable-reply', 'disable-reply'],
-      'add-existing': ['description', 'from', 'enable-reply', 'disable-reply'], 'remove-agent': ['unresolved'],
+      'add-existing': ['description', 'from', 'enable-reply', 'disable-reply'], 'remove-agent': ['force'],
       'fork-agent': ['description', 'from', 'from-agent', 'stdin', 'enable-reply', 'disable-reply', 'allow-handoff-fork'],
       'add-profile': ['spec', 'prompt-file', 'stdin', 'omit-common', 'include-common', 'enable-reply', 'disable-reply', 'one-shot', 'persistent'],
       'modify-profile': ['spec', 'prompt-file', 'stdin', 'omit-common', 'include-common', 'enable-reply', 'disable-reply', 'one-shot', 'persistent'],
@@ -1565,7 +1636,7 @@ export async function main(argv: string[], locked = false) {
     } else if (action === 'recover') {
       await recover(stateFile, state, member, values.from);
     } else if (action === 'remove-agent') {
-      await removeAgent(stateFile, state, member, values.unresolved ?? false);
+      await removeAgent(stateFile, state, member, values.force ?? false);
     }
   } catch (error) {
     console.error(`garcon-manager: ${(error as Error).message}`);

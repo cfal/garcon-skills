@@ -155,10 +155,12 @@ describe('chat-scoped lifecycle', () => {
       expect(member[key]).toBeUndefined();
     }
     const requests = (await calls()).slice(before);
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
     expect(requests[0].args).toEqual(['--config-dir', configDir, '--runtime', 'executor',
       'status', member.chatId, '--messages', '0', '--json']);
     expect(requests[1].args).toEqual(['--config-dir', configDir, '--runtime', 'executor',
+      'chats', '--filter', `id:${leadId}|${member.chatId}`, '--limit', '2', '--json']);
+    expect(requests[2].args).toEqual(['--config-dir', configDir, '--runtime', 'executor',
       'set-parent', member.chatId, leadId, '--json']);
     expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId])
       .toEqual({ chatId: leadId, relation: 'delegation' });
@@ -171,8 +173,52 @@ describe('chat-scoped lifecycle', () => {
     expect((await execute([path.join(teamDir, 'remove-agent'), member.label])).code).toBe(0);
     expect(JSON.parse((await team('roster', '--json')).out).members).toHaveLength(0);
     expect((await team('roster', '--all')).out).toContain('\tremoved\t');
-    expect((await calls()).slice(before + 2).every(call => call.command === 'status' || call.command === '--version')).toBe(true);
+    expect((await calls()).slice(before + 3).filter(c => !['status', '--version'].includes(c.command))
+      .map(c => c.args.slice(4))).toEqual([['archive', member.chatId, '--json']]);
     expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId].chatId).toBe(leadId);
+  });
+
+  test.each([
+    [false, true, true], [true, true, false], [true, false, false], [false, false, false],
+  ])('registration when manager archived=%j and agent archived=%j unarchives=%j', async (manager, agent, unarchive) => {
+    const target = '1794685278640003';
+    settings.archives = { [leadId]: manager, [target]: agent };
+    await mock();
+    expect((await register(target, undefined, 'existing', [])).code).toBe(0);
+    const mutations = (await calls()).filter(c => ['archive', 'unarchive', 'set-parent', 'resume-async'].includes(c.command));
+    expect(mutations.map(c => c.command)).toEqual(['set-parent', ...(unarchive ? ['unarchive'] : []), 'resume-async']);
+    if (unarchive) expect(mutations[1].args.slice(4)).toEqual(['unarchive', target, '--json']);
+  });
+
+  test('missing or malformed archive metadata prevents registration before changing parentage', async () => {
+    const manager = { chatId: leadId, isArchived: false };
+    const agent = { chatId: '1794685278640003', isArchived: true };
+    for (const chats of [[agent], [manager], [agent, agent], [agent, { ...manager, isArchived: 0 }],
+      [manager, { ...agent, isArchived: 'true' }]]) {
+      settings.catalogPages = { 0: { chats, page: { hasMore: false } } };
+      await mock();
+      expect((await register()).err).toContain('archive state unavailable');
+    }
+    expect((await state()).members).toHaveLength(0);
+    expect((await calls()).some(c => ['set-parent', 'unarchive'].includes(c.command))).toBe(false);
+  });
+
+  test('unconfirmed unarchive keeps the removed record and prevents onboarding until explicit restoration', async () => {
+    expect((await register()).code).toBe(0);
+    expect((await team('remove-agent', 'existing')).code).toBe(0);
+    const removed = await state();
+    settings.archiveResponse = { isArchived: true };
+    await mock();
+    const result = await register(undefined, undefined, 'existing', []);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('delegation parent set, but unarchive not confirmed');
+    expect(await state()).toEqual(removed);
+    expect((await calls()).some(c => c.command === 'resume-async')).toBe(false);
+    delete settings.archiveResponse;
+    await mock();
+    expect((await register(undefined, undefined, 'existing', [])).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'unarchive')).toHaveLength(1);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
   });
 
   test.each([null, { chatId: leadId, relation: 'delegation' }, { chatId: '1794685278640009', relation: 'delegation' }])
@@ -202,17 +248,19 @@ describe('chat-scoped lifecycle', () => {
     const discovered = await team('discover', '--json');
     expect(discovered.code).toBe(0);
     expect(JSON.parse(discovered.out).chats[0]).toMatchObject({
-      chatId: '1794685278640003', lineage: settings.lineage, rosterStatus: 'removed', labels: ['existing'],
+      chatId: '1794685278640003', isArchived: true, lineage: settings.lineage, rosterStatus: 'removed', labels: ['existing'],
     });
     expect((await register(undefined, 'Restored work', 'existing', replies ? [] : ['--disable-reply'])).code).toBe(0);
     expect((await state()).members).toHaveLength(1);
     expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(2);
+    expect((await calls()).filter(c => c.command === 'unarchive')).toHaveLength(1);
     expect((await calls()).filter(c => c.command === 'start-async')).toHaveLength(0);
   });
 
   test.each(['CHAT_PARENT_CYCLE', 'PARENT_CHAT_NOT_FOUND', 'CHAT_PARENT_SAVE_FAILED'])
   ('registration surfaces %s and never proceeds to onboarding', async error => {
     settings.parentError = error;
+    settings.archives = { '1794685278640003': true };
     await mock();
     const before = await state();
     const result = await register(undefined, undefined, 'existing', []);
@@ -220,7 +268,7 @@ describe('chat-scoped lifecycle', () => {
     expect(result.err).toContain(error);
     expect(await state()).toEqual(before);
     expect((await calls()).filter(c => c.command === 'set-parent')).toHaveLength(1);
-    expect((await calls()).filter(c => ['start-async', 'resume-async'].includes(c.command))).toHaveLength(0);
+    expect((await calls()).filter(c => ['start-async', 'resume-async', 'unarchive'].includes(c.command))).toHaveLength(0);
   });
 
   test.each([
@@ -264,14 +312,15 @@ describe('chat-scoped lifecycle', () => {
     expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
   });
 
-  test('a local save failure reports confirmed parentage without onboarding or rollback', async () => {
+  test.each([false, true])('local save failure reports confirmed parentage and unarchive=%j without onboarding', async archived => {
     settings.parentBlockSave = true;
+    settings.archives = { '1794685278640003': archived };
     await mock();
     const before = await state();
     try {
       const result = await register(undefined, undefined, 'existing', []);
       expect(result.code).not.toBe(0);
-      expect(result.err).toContain('delegation parent set, but local registration could not be saved');
+      expect(result.err).toContain(`delegation parent set${archived ? ' and chat unarchived' : ''}, but local registration could not be saved`);
       expect(result.err).toContain('no prompt sent');
       expect(result.out).not.toContain('Registered');
       expect(JSON.parse(await readFile(path.join(teamDir, 'state.json.before-set-parent'), 'utf8'))).toEqual(before);
@@ -742,7 +791,7 @@ describe('chat-scoped lifecycle', () => {
     expect((await state()).members).toHaveLength(1);
   });
 
-  test('retirement retains history and refuses busy or queued members', async () => {
+  test('retirement archives only idle members and retains history', async () => {
     await add();
     for (const field of ['busy', 'queued', 'paused']) {
       settings[field] = true;
@@ -755,7 +804,81 @@ describe('chat-scoped lifecycle', () => {
     expect(JSON.parse((await team('roster', '--json')).out).members).toHaveLength(0);
     expect(JSON.parse((await team('roster', '--all', '--json')).out).members[0].status).toBe('retired');
     expect((await add()).code).not.toBe(0);
-    expect((await calls()).filter(c => ['stop', 'archive', 'delete'].includes(c.command))).toHaveLength(0);
+    expect((await calls()).filter(c => ['stop', 'archive', 'delete'].includes(c.command)).map(c => c.args))
+      .toEqual([['--config-dir', configDir, '--runtime', 'executor', 'archive', '1794685278640001', '--json']]);
+  });
+
+  test.each(['steeringEntryId', 'pause'])('ordinary removal refuses a queue missing %s', async field => {
+    await add();
+    settings.omitQueueField = field;
+    await mock();
+    expect((await team('remove-agent', 'builder')).err).toContain('status is uncertain');
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
+    expect((await state()).members[0].status).toBe('active');
+  });
+
+  test.each(['busy', 'queued', 'paused'])('--force archives a %s chat without stopping or deleting work', async field => {
+    await add();
+    const reply = await replyFile();
+    settings[field] = true;
+    await mock();
+    const before = (await calls()).length;
+    const result = await team('remove-agent', 'builder', '--force');
+    expect(result.code).toBe(0);
+    expect(result.out).toContain('Work and delivery may continue');
+    expect((await state()).members[0].status).toBe('retired');
+    expect((await execute([reply, '--stdin'], 'Late reply')).code).not.toBe(0);
+    expect((await calls()).slice(before).map(c => c.command)).toEqual(['status', 'archive']);
+  });
+
+  test('--force still requires the correct chat identity and a confirmed archive', async () => {
+    await add();
+    const saved = await state();
+    settings.memberChat = { id: leadId };
+    await mock();
+    expect((await team('remove-agent', 'builder', '--force')).err).toContain('identity mismatch');
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
+    delete settings.memberChat;
+    settings.busy = true;
+    settings.archiveExit = 3;
+    await mock();
+    expect((await team('remove-agent', 'builder', '--force')).err).toContain('archive not confirmed');
+    expect(await state()).toEqual(saved);
+  });
+
+  test.each([{ archiveExit: 3 }, { archiveResponse: { success: false } }, { archiveResponse: { chatId: leadId } },
+    { archiveResponse: { isArchived: false } }, { archiveResponse: { changed: 'yes' } },
+  ])('unconfirmed archive preserves membership until a confirmed retry: %j', async failure => {
+    await add();
+    const before = await state();
+    Object.assign(settings, failure);
+    await mock();
+    const result = await team('remove-agent', 'builder');
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain('archive not confirmed');
+    expect(await state()).toEqual(before);
+    expect((await calls()).filter(c => c.command === 'archive')).toHaveLength(1);
+    delete settings.archiveExit;
+    delete settings.archiveResponse;
+    await mock();
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect((await state()).members[0].status).toBe('retired');
+  });
+
+  test('local retirement failure reports a confirmed archive without rollback', async () => {
+    await add();
+    settings.archiveBlockSave = true;
+    await mock();
+    const file = path.join(teamDir, 'state.json');
+    try {
+      const result = await team('remove-agent', 'builder');
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain('chat archived, but local removal could not be saved');
+      expect((await calls()).some(c => c.command === 'unarchive')).toBe(false);
+    } finally {
+      await rm(file, { recursive: true, force: true });
+      await rename(file + '.before-archive', file);
+    }
   });
 
   test('retirement handles externally deleted chats but refuses uncertain status failures', async () => {
@@ -772,21 +895,21 @@ describe('chat-scoped lifecycle', () => {
     await mock();
     expect((await team('remove-agent', 'builder')).code).toBe(0);
     expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'missing-chat' });
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
   });
 
   test('ordinary retirement is idempotent without rewriting state or querying Garcon', async () => {
     await add();
     const result = await team('remove-agent', 'builder');
     expect(result.code).toBe(0);
-    expect(result.out).toBe('Removed builder. Chat and transcript retained.\n');
+    expect(result.out).toBe('Removed builder. Chat archived, transcript retained.\n');
     const saved = await readFile(path.join(teamDir, 'state.json'), 'utf8');
     const previousCalls = await calls();
     settings.offline = true;
     await mock();
     expect(await team('remove-agent', 'builder')).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
-    const unresolved = await team('remove-agent', 'builder', '--unresolved');
-    expect(unresolved.code).toBe(1);
-    expect(unresolved.err).toContain('--unresolved applies only to unresolved launches');
+    expect(await team('remove-agent', 'builder', '--force')).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
+    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
     expect(await readFile(path.join(teamDir, 'state.json'), 'utf8')).toBe(saved);
     expect(await calls()).toEqual(previousCalls);
   });
@@ -797,7 +920,7 @@ describe('chat-scoped lifecycle', () => {
     await add();
     await rm(path.join(root, 'child.json'));
     for (const retired of [false, true]) {
-      if (retired) expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+      if (retired) expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
       const before = (await state()).members[0];
       const previousCalls = await calls();
       const description = retired ? 'Still awaiting evidence' : 'Awaiting evidence';
@@ -814,20 +937,22 @@ describe('chat-scoped lifecycle', () => {
     settings.mode = 'lost';
     await mock();
     await add();
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).not.toBe(0);
     const child = await readFile(path.join(root, 'child.json'), 'utf8');
     await rm(path.join(root, 'child.json'));
     expect((await team('remove-agent', 'builder')).code).not.toBe(0);
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
     expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'unresolved' });
     expect((await add()).code).not.toBe(0);
-    expect((await team('remove-agent', 'builder')).code).not.toBe(0);
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
     await writeFile(path.join(root, 'child.json'), child);
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).out).toContain('Already removed');
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
     expect((await team('recover', 'builder')).code).toBe(0);
     expect((await state()).members[0].status).toBe('active');
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'archive')).toHaveLength(1);
   });
 
   test('option terminators survive locking and callers cannot bypass flock with --locked', async () => {
@@ -970,8 +1095,6 @@ describe('chat-scoped lifecycle', () => {
     expect((await add()).code).not.toBe(0);
     expect((await state()).members[0].status).toBe('rejected');
     const previousCalls = await calls();
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(1);
-    expect((await state()).members[0].status).toBe('rejected');
     expect(await team('remove-agent', 'builder')).toMatchObject({ code: 0, out: 'Removed rejected start: builder. No chat was accepted.\n' });
     expect((await state()).members[0].status).toBe('retired');
     expect(await calls()).toEqual(previousCalls);
@@ -1233,8 +1356,9 @@ describe('forked roster agents', () => {
     expect((await state()).members[0].status).toBe('active');
   });
 
-  test('parent failure preserves the known fork; recovery never creates another', async () => {
+  test.each([false, true])('recovery restores a force-removed fork with manager archived=%j', async archived => {
     settings.parentError = 'CHAT_PARENT_SAVE_UNKNOWN';
+    settings.archives = { [leadId]: archived };
     await mock();
     expect((await fork('branch', undefined, 'Review just the migration.')).code).not.toBe(0);
     const saved = await state();
@@ -1243,14 +1367,67 @@ describe('forked roster agents', () => {
     expect((await team('recover', 'branch', '--from', '1794685278640005')).code).not.toBe(0);
     expect((await register('1794685278640004', undefined, 'branch')).code).not.toBe(0);
     expect((await team('remove-agent', 'branch')).code).not.toBe(0);
-    expect((await team('remove-agent', 'branch', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'branch', '--force')).code).toBe(0);
+    expect((await calls()).at(-1).args.slice(4)).toEqual(['archive', '1794685278640004', '--json']);
     delete settings.parentError;
     await mock();
+    const before = (await calls()).length;
     expect((await team('recover', 'branch')).code).toBe(0);
+    const changes = (await calls()).slice(before).filter(c => ['set-parent', 'unarchive', 'resume-async'].includes(c.command));
+    expect(changes.map(c => c.command)).toEqual(['set-parent', ...(archived ? [] : ['unarchive']), 'resume-async']);
+    expect(JSON.parse(await readFile(path.join(root, 'archives.json'), 'utf8'))['1794685278640004']).toBe(archived);
     expect((await state()).members[0]).toMatchObject({ status: 'active', onboarding: 'accepted' });
     expect((await state()).members[0].retirementReason).toBeUndefined();
     expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
     expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('failed unarchive keeps a removed fork recoverable without sending its pending task', async () => {
+    settings.parentError = 'parent unavailable';
+    await mock();
+    expect((await fork('branch', undefined, 'Review this migration.')).code).not.toBe(0);
+    expect((await team('remove-agent', 'branch', '--force')).code).toBe(0);
+    delete settings.parentError;
+    settings.archiveExit = 3;
+    await mock();
+    expect((await team('recover', 'branch')).err).toContain('unarchive failed');
+    expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'unresolved' });
+    expect((await calls()).some(c => c.command === 'resume-async')).toBe(false);
+    delete settings.archiveExit;
+    await mock();
+    expect((await team('recover', 'branch')).code).toBe(0);
+    expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
+  });
+
+  test('forced removal of an unresolved fork requires confirmed absence or verified ownership', async () => {
+    settings.parentError = 'parent unavailable';
+    await mock();
+    expect((await fork()).code).not.toBe(0);
+    const saved = await state();
+    const target = saved.members[0].chatId;
+    await writeFile(path.join(root, 'parents.json'), JSON.stringify({ [target]: { chatId: '1794685278649999' } }));
+    await mock();
+    expect((await team('remove-agent', 'branch', '--force')).err).toContain('foreign or unknown');
+    settings.statusFailure = true;
+    await mock();
+    expect((await team('remove-agent', 'branch', '--force')).err).toContain('absence is not confirmed');
+    expect(await state()).toEqual(saved);
+    settings.missing = true;
+    await mock();
+    expect((await team('remove-agent', 'branch', '--force')).out).toContain('Chat no longer exists');
+    expect((await state()).members[0]).toMatchObject({ status: 'retired', chatId: target, retirementReason: 'unresolved' });
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
+  });
+
+  test('forced removal never guesses the target of a lost fork response', async () => {
+    settings.forkOutput = 'lost response';
+    await mock();
+    expect((await fork()).code).not.toBe(0);
+    const before = await calls();
+    expect((await team('remove-agent', 'branch', '--force')).code).toBe(0);
+    expect(await calls()).toEqual(before);
+    expect((await state()).members[0].chatId).toBeUndefined();
+    expect((await team('recover', 'branch', '--from', '1794685278640004')).code).toBe(0);
   });
 
   test('local save failure retains creation evidence and prints the fork ID for recovery', async () => {
@@ -1277,9 +1454,14 @@ describe('forked roster agents', () => {
     settings.catalogChats[0].lineage = { ...child.lineage, ordinal: 9 };
     await mock();
     expect((await team('recover', 'branch')).err).toContain('lineage mismatch');
+    expect((await team('remove-agent', 'branch', '--force')).err).toContain('lineage mismatch');
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
     expect(await state()).toEqual(saved);
     settings.catalogChats[0].lineage.ordinal = 7;
     await mock();
+    expect((await team('remove-agent', 'branch', '--force')).code).toBe(0);
+    expect((await calls()).at(-1).args.slice(4)).toEqual(['archive', child.chatId, '--json']);
+    expect((await state()).members[0]).toMatchObject({ chatId: child.chatId, retirementReason: 'unresolved' });
     expect((await team('recover', 'branch')).code).toBe(0);
     expect((await calls()).filter(c => c.command === 'fork')).toHaveLength(1);
   });
@@ -1399,8 +1581,9 @@ describe('forked roster agents', () => {
     expect(refused.err).toContain('verifying a definitive refusal with no created chat');
     expect((await calls()).filter(c => c.command === 'fork').every(c => !c.args.includes('--allow-handoff-fork'))).toBe(true);
     expect((await state()).members.at(-1).status).toBe('pending');
-    const removal = await team('remove-agent', 'unsettled', '--unresolved');
+    const removal = await team('remove-agent', 'unsettled', '--force');
     expect(removal.code).toBe(0);
+    expect((await calls()).some(c => c.command === 'archive')).toBe(false);
     expect(removal.out).toContain('do not fork again while creation is uncertain');
     expect(removal.out).toContain('verified definitive refusal with no created chat');
     expect(removal.out).not.toContain('never fork again');
@@ -1450,7 +1633,7 @@ describe('forked roster agents', () => {
     const oldReply = await replyFile('branch');
     settings.busy = true;
     await mock();
-    expect((await team('remove-agent', 'branch', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'branch', '--force')).code).toBe(0);
     expect((await register('1794685278640004', 'Own rollout', 'branch', [])).code).not.toBe(0);
     const saved = await state();
     expect(saved.members[0]).toMatchObject({ status: 'active', onboarding: 'pending', fork: { restored: true } });
@@ -1907,7 +2090,7 @@ describe('label messaging', () => {
     expect(sent.args.slice(4)).toEqual(['resume-async', '1794685278640001', '--allow-steer', '--json',
       '--message-title', 'Manager message', '--color', '#0F766E', '--collapsible', '-']);
     const [record] = await deliveries();
-    expect(sent.input).toBe(`<garcon-manager-message ref="${record.reference}">\n${body}\n</garcon-manager-message>\n`);
+    expect(sent.input).toBe(`<garcon-manager-message>\n${body}\n</garcon-manager-message>\n`);
     expect(record).toMatchObject({ status: 'accepted', direction: 'message', label: 'builder', content: sent.input,
       envelope: { delivery: 'new-turn', receipt: { turnId: 'message-turn' } } });
     expect((await stat(path.join(teamDir, 'messages', record.reference + '.json'))).mode & 0o777).toBe(0o600);
@@ -1937,7 +2120,7 @@ describe('label messaging', () => {
     expect(await state()).toEqual(before);
     const sent = (await calls()).at(-1);
     const [record] = await deliveries();
-    expect(sent.input).toBe(`<garcon-manager-reply agent="builder" ref="${record.reference}">\nDone; all checks passed.\n</garcon-manager-reply>\n`);
+    expect(sent.input).toBe('<garcon-manager-reply agent="builder">\nDone; all checks passed.\n</garcon-manager-reply>\n');
     expect(sent.args.slice(4)).toEqual(['resume-async', leadId, '--allow-steer', '--json',
       '--message-title', 'builder reply', '--color', '#7C3AED', '--collapsible', '-']);
     expect(record.direction).toBe('reply');
@@ -2024,7 +2207,7 @@ describe('label messaging', () => {
     const file = await replyFile();
     const child = await readFile(path.join(root, 'child.json'), 'utf8');
     await rm(path.join(root, 'child.json'));
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
     expect((await execute([file, '--stdin'], 'Late work')).code).not.toBe(0);
     await writeFile(path.join(root, 'child.json'), child);
     expect((await team('recover', 'builder')).code).toBe(0);
@@ -2110,7 +2293,9 @@ describe('label messaging', () => {
       expect(result.err).toContain(settings.resumeError);
       expect(result.err).toContain('inspect the recipient');
     }
-    expect((await deliveries())[0]).toMatchObject({ direction, status: 'unresolved', errors: settings.resumeError + '\n' });
+    const [record] = await deliveries();
+    expect(record).toMatchObject({ direction, status: 'unresolved', errors: settings.resumeError + '\n' });
+    expect(result.err).toContain(record.reference);
     expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(1);
     expect(await state()).toEqual(before);
   });
@@ -2146,7 +2331,7 @@ describe('label messaging', () => {
     const before = await state();
     const count = (await calls()).length;
     expect((await register(undefined, undefined, 'reviewer', [])).code).toBe(0);
-    expect((await calls()).slice(count).map(c => c.command)).toEqual(['status', 'status', 'set-parent', 'resume-async']);
+    expect((await calls()).slice(count).map(c => c.command)).toEqual(['status', 'status', 'chats', 'set-parent', 'resume-async']);
     expect(JSON.parse(await readFile(path.join(root, 'set-parent-state.json'), 'utf8'))).toEqual(before);
     const member = (await state()).members[0];
     expect(JSON.parse(await readFile(path.join(root, 'parents.json'), 'utf8'))[member.chatId])
@@ -2237,14 +2422,14 @@ describe('label messaging', () => {
     expect((await team('remove-agent', 'reviewer')).err).toContain('onboarding is unconfirmed');
     expect(await state()).toEqual(saved);
     expect(await calls()).toEqual(before);
-    expect((await team('remove-agent', 'reviewer', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'reviewer', '--force')).code).toBe(0);
     expect((await state()).members[0]).toMatchObject({ status: 'retired', onboarding: 'pending' });
     expect((await state()).members[0].retirementReason).toBeUndefined();
     expect((await execute([oldReply, '--stdin'], 'Late reply')).code).not.toBe(0);
     expect((await team('recover', 'reviewer')).code).not.toBe(0);
     expect((await team('onboard', 'reviewer')).code).not.toBe(0);
     expect((await team('remove-agent', 'reviewer')).out).toContain('Already removed');
-    expect(await calls()).toEqual(before);
+    expect((await calls()).slice(before.length).map(c => c.command)).toEqual(['status', 'archive']);
     delete settings.resumeOutput;
     await mock();
     expect((await register(undefined, undefined, 'reviewer', [])).code).toBe(0);
@@ -2755,10 +2940,10 @@ exec ${flock} "$@"
     expect(status.out).toContain(`running; callback: pending; files: ${dir}; unresolved`);
     expect((await team('export', 'builder')).err).toContain(dir);
     expect((await execute([await replyFile(), '--stdin'], 'Stale progress')).code).not.toBe(0);
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
     expect((await state()).members[0]).toMatchObject({ status: 'retired', retirementReason: 'unresolved' });
     const removed = await state();
-    for (const flags of [[], ['--unresolved']]) {
+    for (const flags of [[], ['--force']]) {
       expect(await team('remove-agent', 'builder', ...flags)).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
       expect(await state()).toEqual(removed);
     }
@@ -2768,13 +2953,13 @@ exec ${flock} "$@"
     expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
   });
 
-  test('unresolved removal never disables a live worker', async () => {
+  test('forced removal never disables a live worker', async () => {
     await nativeProfile();
     settings.nativeGate = true;
     await mock();
     expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
     const saved = await state();
-    expect((await team('remove-agent', 'builder', '--unresolved')).err).toContain('one-shot agent is busy');
+    expect((await team('remove-agent', 'builder', '--force')).err).toContain('one-shot agent is busy');
     expect(await state()).toEqual(saved);
   });
 
@@ -2782,11 +2967,10 @@ exec ${flock} "$@"
     await nativeProfile();
     expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
     expect((await team('wait-agent', 'builder', '--timeout-ms', '10000')).code).toBe(0);
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).not.toBe(0);
-    expect((await team('remove-agent', 'builder')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
     const removed = await state();
     expect(removed.members[0].retirementReason).toBeUndefined();
-    for (const flags of [[], ['--unresolved']]) {
+    for (const flags of [[], ['--force']]) {
       expect(await team('remove-agent', 'builder', ...flags)).toMatchObject({ code: 0, out: 'Already removed: builder\n' });
       expect(await state()).toEqual(removed);
     }
@@ -2808,7 +2992,7 @@ exec ${flock} "$@"
     expect(waiting.err).toContain(dir);
     expect((await team('status', 'builder')).out).toContain(`files: ${dir}; unresolved`);
     expect((await team('export', 'builder')).err).toContain(dir);
-    expect((await team('remove-agent', 'builder', '--unresolved')).code).toBe(0);
+    expect((await team('remove-agent', 'builder', '--force')).code).toBe(0);
     expect(await readFile(response, 'utf8')).toBe('Final native response.');
     expect((await calls()).filter(c => c.command === 'resume-async')).toHaveLength(0);
   });

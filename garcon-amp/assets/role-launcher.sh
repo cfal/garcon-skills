@@ -1062,8 +1062,8 @@ console.log(`${prefix}${displayedSpec}${suffix}`);
 }
 
 print_callback_result() {
-  local status=$1 bytes=$2 elapsed=$3 run_id=$4 agent_status=$5
-  printf '<garcon-amp-result agent="%s" ref="%s">\n\n' "$ROLE" "$run_id"
+  local status=$1 bytes=$2 elapsed=$3 agent_status=$4
+  printf '<garcon-amp-result agent="%s">\n\n' "$ROLE"
   if (( status == 0 )); then
     print_file_with_newline "$RESPONSE_FILE"
   elif [[ "$agent_status" == 0 && -z "$bytes" && -s "$RESPONSE_FILE" ]]; then
@@ -1118,7 +1118,7 @@ send_callback() {
     -
   )
   output="$(
-    print_callback_result "$status" "$bytes" "$elapsed" "$run_id" "$agent_status" \
+    print_callback_result "$status" "$bytes" "$elapsed" "$agent_status" \
       | (cd "$GARCON_PATH" && "${callback_command[@]}") 2>&1
   )" || send_status=$?
 

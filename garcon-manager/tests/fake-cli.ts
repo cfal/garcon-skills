@@ -15,6 +15,8 @@ const schemaVersion = settings.schemaVersion ?? 2;
 const lineage = settings.lineage ?? null;
 const parentsFile = path.join(root, 'parents.json');
 const parents = JSON.parse(await readFile(parentsFile, 'utf8').catch(() => '{}'));
+const archivesFile = path.join(root, 'archives.json');
+const archives = JSON.parse(await readFile(archivesFile, 'utf8').catch(() => '{}'));
 const forksFile = path.join(root, 'forks.json');
 const forks = JSON.parse(await readFile(forksFile, 'utf8').catch(() => '{}'));
 let result: any;
@@ -38,6 +40,19 @@ if (command === '--version') {
     processingPhase: target === parent.id || settings.busy ? 'running' : null,
     control: { queue: { entries: settings.queued ? [{}] : [], steeringEntryId: null,
       pause: settings.paused ? {} : null } } };
+  if (settings.omitQueueField) delete result.control.queue[settings.omitQueueField];
+} else if (command === 'archive' || command === 'unarchive') {
+  const isArchived = command === 'archive';
+  const changed = (archives[target] ?? settings.archives?.[target] ?? false) !== isArchived;
+  archives[target] = isArchived;
+  await writeFile(archivesFile, JSON.stringify(archives));
+  result = { success: true, chatId: target, isArchived, changed, isPinned: false,
+    orderGroup: isArchived ? 'archived' : 'normal', ...settings.archiveResponse };
+  if (settings.archiveBlockSave) {
+    const file = path.join(root, 'config', 'garcon-manager', parent.id, 'state.json');
+    await rename(file, file + '.before-archive');
+    await mkdir(file);
+  }
 } else if (command === 'set-parent') {
   const stateFile = path.join(root, 'config', 'garcon-manager', parent.id, 'state.json');
   await writeFile(path.join(root, 'set-parent-state.json'), await readFile(stateFile));
@@ -145,17 +160,23 @@ if (command === '--version') {
   let children: any[] = [];
   try { children = [JSON.parse(await readFile(path.join(root, 'child.json'), 'utf8'))]; } catch {}
   children = settings.catalogChats ?? [...children, ...Object.values(forks)];
-  children = children.map(child => ({ title: 'Existing chat', executorId: 'executor-1',
-    isArchived: false, isProcessing: false, ...child,
-    ...(schemaVersion !== 1 && parents[child.chatId] ? { parentChatId: parents[child.chatId].chatId } : {}) }));
   const filter = value('--filter');
+  if (filter.startsWith('id:') && filter.includes('|')) {
+    for (const chatId of filter.slice(3).split('|')) {
+      if (!children.some(child => child.chatId === chatId)) children.push({ chatId, tags: [] });
+    }
+  }
+  children = children.map(child => ({ title: 'Existing chat', executorId: 'executor-1',
+    isProcessing: false, ...child,
+    isArchived: archives[child.chatId] ?? settings.archives?.[child.chatId] ?? child.isArchived ?? false,
+    ...(schemaVersion !== 1 && parents[child.chatId] ? { parentChatId: parents[child.chatId].chatId } : {}) }));
   for (const term of filter.split(' ')) {
     const [field, expected] = term.split(':');
     children = children.filter(child => {
       switch (field) {
         case 'parent': return child.parentChatId === expected;
         case 'tag': return child.tags.includes(expected);
-        case 'id': return child.chatId === expected;
+        case 'id': return expected.split('|').includes(child.chatId);
         default: return false;
       }
     });
@@ -172,5 +193,6 @@ if (command === '--version') {
 console.log(JSON.stringify(result));
 if (command === 'resume-async') process.exit(settings.resumeExit ?? 0);
 if (command === 'set-parent') process.exit(settings.parentExit ?? 0);
+if (command === 'archive' || command === 'unarchive') process.exit(settings.archiveExit ?? 0);
 if (command === 'fork') process.exit(settings.forkExit ?? 0);
 process.exit(settings.mode === 'title-failure' && command === 'start-async' ? 3 : 0);
