@@ -24,7 +24,11 @@ if (command === '--version') {
   console.log('garcon-cli test');
   process.exit(0);
 } else if (command === 'status') {
-  if (settings.offline) process.exit(3);
+  const [, configDir, , runtime] = args;
+  if (settings.offline || settings.failRuntime === runtime) process.exit(3);
+  if (settings.moveEndpoint && runtime === 'auto') {
+    await rename(path.join(configDir, '.ipc'), path.join(configDir, 'executor/.ipc'));
+  }
   if (target !== parent.id && settings.missing) { console.error('SESSION_NOT_FOUND'); process.exit(2); }
   if (target !== parent.id && settings.statusExit2) process.exit(2);
   if (target !== parent.id && settings.statusFailure) process.exit(3);

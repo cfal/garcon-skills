@@ -5,7 +5,6 @@ import { open, readFile, readdir, realpath, stat, writeFile } from 'node:fs/prom
 import { createInterface } from 'node:readline';
 import type { Spec } from './config.ts';
 
-// Native invocation and isolation follow garcon-amp/assets/role-launcher.sh.
 const codexIsolation = [
   'apps', 'browser_use', 'browser_use_external', 'browser_use_full_cdp_access', 'computer_use',
   'enable_mcp_apps', 'external_agent_memory_import', 'goals', 'hooks', 'in_app_browser', 'memories',
@@ -54,6 +53,7 @@ export interface NativeRequest {
   projectPath: string;
   policy: string;
   prompt: string;
+  agyAllow?: string[];
 }
 
 export async function resolveNativeBinary(agent: string): Promise<string> {
@@ -185,6 +185,9 @@ export async function runNative(dir: string, request: NativeRequest): Promise<st
       '--add-dir', request.projectPath];
     if (spec.model !== 'default') args.push(`--model=${spec.model}`);
     if (spec.effort) args.push('--effort', spec.effort);
+    if (request.agyAllow?.length) {
+      args.push('--settings', JSON.stringify({ permissions: { allow: request.agyAllow } }));
+    }
     await execute([...args, '--print='], output, stdin);
     let final: string | undefined;
     const invalidStream = `invalid Antigravity print stream; inspect ${output}`;

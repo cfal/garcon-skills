@@ -2745,6 +2745,60 @@ describe('one-shot agents and idle waits', () => {
     expect((await nativeCalls())[0].args).toContain('ultra');
   });
 
+  test('Antigravity snapshots agy-allow per launch and omits settings after clearing it', async () => {
+    await nativeProfile('agy:gemini-4-neon:xhigh');
+    const rules = ['command(git status)', 'command(regex:git (diff|log) -n [0-9]{1,2})'];
+    const allow = JSON.stringify(rules);
+    expect((await team('modify-profile', 'oneshot', '--agy-allow', allow)).code).toBe(0);
+    expect((await team('profiles')).out).toContain('agy-allow=' + allow);
+    expect((await team('modify-profile', 'oneshot', '--omit-common')).code).toBe(0);
+    expect((await add('first', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('modify-profile', 'oneshot', '--agy-allow', '[]')).code).toBe(0);
+    expect((await team('profiles')).out).not.toContain('agy-allow=');
+    expect((await team('wait-agent', 'first')).out).toContain('result: finished');
+    expect((await add('second', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'second')).out).toContain('result: finished');
+    const [first, second] = await nativeCalls();
+    expect(first.args).toEqual(['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands',
+      '--add-dir', root, '--model=gemini-4-neon', '--effort', 'xhigh',
+      '--settings', JSON.stringify({ permissions: { allow: rules } }), '--print=']);
+    expect(first.input).not.toContain(rules[0]);
+    expect(second.args).not.toContain('--settings');
+    expect(second.args).not.toContain('--dangerously-skip-permissions');
+  });
+
+  test('Antigravity profile edits reject invalid permission changes without altering the config', async () => {
+    const flags = ['--agy-allow', '["command(git status)"]'];
+    expect((await team('add-profile', 'checks', '--prompt-file', 'prompts/REVIEW.md',
+      '--spec', 'antigravity:default:default', '--one-shot', ...flags)).code).toBe(0);
+    expect((await managerConfig()).profiles.get('checks')?.['agy-allow']).toEqual(['command(git status)']);
+    expect((await team('modify-profile', 'checks', '--agy-allow', '["command(git diff --stat)"]')).code).toBe(0);
+    const saved = await managerConfig();
+    expect(saved.profiles.get('checks')?.['agy-allow']).toEqual(['command(git diff --stat)']);
+    for (const change of [['--persistent'], ['--spec', 'claude:other:high'], ['--agy-allow', '{"allow":["command(*)"]}']]) {
+      expect((await team('modify-profile', 'checks', ...change)).code).not.toBe(0);
+      expect(await managerConfig()).toEqual(saved);
+    }
+    expect((await add('invalid', flags)).err).toContain('unsupported option');
+    expect((await team('modify-profile', 'checks', '--persistent', '--agy-allow', '[]')).code).toBe(0);
+    expect((await managerConfig()).profiles.get('checks')?.['agy-allow']).toBeUndefined();
+  });
+
+  test('inherited agy-allow requires an Antigravity parent before reserving a label', async () => {
+    await nativeProfile('inherit');
+    Object.assign(settings.parent, { apiProviderId: null, modelEndpointId: null, modelProtocol: null });
+    await mock();
+    expect((await team('modify-profile', 'oneshot', '--agy-allow', '["read_file(src)"]')).code).toBe(0);
+    expect((await add('builder', ['--profile', 'oneshot'])).err).toContain('agy-allow');
+    expect((await state()).members).toHaveLength(0);
+    Object.assign(settings.parent, { agentId: 'antigravity', model: null, thinkingMode: 'none' });
+    await mock();
+    expect((await add('builder', ['--profile', 'oneshot'])).code).toBe(0);
+    expect((await team('wait-agent', 'builder')).out).toContain('result: finished');
+    const [call] = await nativeCalls();
+    expect(call.args).toContain('{"permissions":{"allow":["read_file(src)"]}}');
+  });
+
   test('Antigravity prefers the installed wrapper over a shadowing raw binary and honors an explicit override', async () => {
     await nativeProfile('inherit');
     Object.assign(settings.parent, { agentId: 'antigravity', model: null, thinkingMode: 'none',
@@ -3045,60 +3099,247 @@ exec ${flock} "$@"
   });
 });
 
-async function runtimeFile(runtime: 'controller' | 'executor', startedAt: string) {
-  const file = path.join(configDir, runtime === 'controller' ? 'runtime.json' : 'executor/runtime.json');
-  await mkdir(path.dirname(file), { recursive: true });
-  const descriptor = { schemaVersion: 1, startedAt, pid: 1, instanceId: 'test', baseUrl: 'http://127.0.0.1:1',
-    localCapability: 'garcon_local_' + 'x'.repeat(43),
-    ...(runtime === 'controller' ? { workspaceDir: '/workspace' } : { kind: 'executor-cli' }) };
-  await writeFile(file, JSON.stringify(descriptor), { mode: 0o600 });
-  return file;
-}
+describe('setup CLI relocation', () => {
+  let oldCli: string;
+  let newCli: string;
+
+  beforeEach(async () => {
+    const bin = path.join(root, 'bin');
+    const local = path.join(root, '.local', 'bin');
+    await mkdir(bin);
+    await mkdir(local, { recursive: true });
+    oldCli = path.join(bin, 'garcon-cli');
+    newCli = path.join(local, 'garcon-cli');
+    await writeFile(oldCli, `#!/bin/sh\nexec "${process.execPath}" "$MANAGER_TEST_ROOT/repo/cli/main.ts" "$@"\n`, { mode: 0o700 });
+    await symlink(Bun.which('flock')!, path.join(local, 'flock'));
+    env.PATH = `${local}:${bin}`;
+    await rm(teamDir, { recursive: true });
+    expect((await init()).code).toBe(0);
+    expect((await state()).cli).toEqual([oldCli]);
+  });
+
+  test('rediscovers a moved binary and preserves the roster, config and runtime', async () => {
+    expect((await register('1794685278640003')).code).toBe(0);
+    const saved = await state();
+    const config = await managerConfig();
+    await rename(oldCli, newCli);
+    env.GARCON_RUNTIME = 'controller';
+    const before = (await calls()).length;
+    expect((await init()).code).toBe(0);
+    expect(await state()).toEqual({ ...saved, cli: [newCli] });
+    expect(await managerConfig()).toEqual(config);
+    expect((await calls()).slice(before).map(c => [c.command, ...c.args.slice(0, 4)])).toEqual([
+      ['--version', '--config-dir', configDir, '--runtime', 'executor'],
+      ['status', '--config-dir', configDir, '--runtime', 'executor'],
+    ]);
+    expect((await team('status', 'existing')).code).toBe(0);
+  });
+
+  test('keeps an existing binary even if another is earlier on PATH or the saved one fails', async () => {
+    await copyFile(oldCli, newCli);
+    expect((await init()).code).toBe(0);
+    expect((await state()).cli).toEqual([oldCli]);
+    await writeFile(oldCli, '#!/bin/sh\nexit 1\n');
+    expect((await init()).err).toContain('CLI verification failed');
+    expect((await state()).cli).toEqual([oldCli]);
+  });
+
+  test('a dangling binary link can recover only after a replacement passes validation', async () => {
+    const saved = await state();
+    const working = path.join(root, 'working-cli');
+    await rename(oldCli, working);
+    await symlink('removed-target', oldCli);
+    await writeFile(newCli, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    expect((await init()).err).toContain('CLI verification failed');
+    expect(await state()).toEqual(saved);
+    await rename(working, newCli);
+    settings.offline = true;
+    await mock();
+    expect((await init()).err).toContain('Garcon status failed');
+    expect(await state()).toEqual(saved);
+    settings.offline = false;
+    await mock();
+    expect((await init()).code).toBe(0);
+    expect((await state()).cli).toEqual([newCli]);
+  });
+
+  test('a missing binary never falls back to a repository or overrides explicit selectors', async () => {
+    const saved = await state();
+    await rm(oldCli);
+    env.HOME = root;
+    await symlink(path.join(root, 'repo'), path.join(root, 'garcon'));
+    expect((await init()).err).toContain('PATH');
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).err).toContain('preserves its CLI/runtime');
+    expect((await init(leadId, ['--runtime', 'controller'])).err).toContain('preserves its CLI/runtime');
+    expect(await state()).toEqual(saved);
+  });
+
+  test('a missing repository entry point stays bound to its repository', async () => {
+    await rm(teamDir, { recursive: true });
+    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
+    const saved = await state();
+    await rm(saved.cli[1]);
+    await writeFile(oldCli, '#!/bin/sh\n: > "$MANAGER_TEST_ROOT/unexpected-cli"\nexit 1\n');
+    expect((await init()).err).toContain('ENOENT');
+    expect(await Bun.file(path.join(root, 'unexpected-cli')).exists()).toBe(false);
+    expect(await state()).toEqual(saved);
+  });
+});
+
+describe('setup IPC selection', () => {
+  const listeners: Bun.SocketListener[] = [];
+  let initialCallCount: number;
+
+  beforeEach(async () => {
+    await rm(teamDir, { recursive: true });
+    env.GARCON_RUNTIME = '';
+    initialCallCount = (await calls()).length;
+  });
+
+  afterEach(() => {
+    for (const listener of listeners.splice(0)) listener.stop(true);
+  });
+
+  async function socket(runtime: string) {
+    const dir = path.join(configDir, runtime === 'controller' ? '.ipc' : 'executor/.ipc');
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, 'cli.sock');
+    listeners.push(Bun.listen({ unix: file, socket: { data() {} } }));
+    await chmod(file, 0o600);
+    return file;
+  }
+
+  function setupRuntime(...args: string[]) {
+    return init(leadId, ['--garcon-path', path.join(root, 'repo'), ...args]);
+  }
+
+  async function statusRoles() {
+    return (await calls()).slice(initialCallCount).filter(c => c.command === 'status').map(c => c.args[3]);
+  }
+
+  async function expectFailure(message: string, ...args: string[]) {
+    const result = await setupRuntime(...args);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain(message);
+    expect(await Bun.file(path.join(teamDir, 'state.json')).exists()).toBe(false);
+  }
+
+  test.each(['controller', 'executor'])('auto validates and pins the sole %s socket', async runtime => {
+    await socket(runtime);
+    expect((await setupRuntime()).code).toBe(0);
+    expect((await state()).runtime).toBe(runtime);
+    expect(await statusRoles()).toEqual(['auto', runtime]);
+  });
+
+  test('an empty config root has no default role', async () => {
+    await expectFailure('no controller or executor');
+    expect(await statusRoles()).toEqual([]);
+  });
+
+  test('auto accepts a 103-byte controller path even when the executor path is too long', async () => {
+    const padding = 103 - Buffer.byteLength(path.join(root, 'é/.ipc/cli.sock'));
+    configDir = path.join(root, 'é' + 'x'.repeat(padding));
+    teamDir = path.join(configDir, 'garcon-manager', leadId);
+    await socket('controller');
+    await writeFile(path.join(configDir, 'executor'), '');
+    expect((await setupRuntime()).code).toBe(0);
+    expect((await state()).runtime).toBe('controller');
+    configDir += 'x';
+    teamDir = path.join(configDir, 'garcon-manager', leadId);
+    await expectFailure('103 bytes');
+  });
+
+  test('leftover descriptors cannot supply a missing endpoint or override the sole socket', async () => {
+    await mkdir(path.join(configDir, 'executor'));
+    await writeFile(path.join(configDir, 'executor/runtime.json'), JSON.stringify({
+      schemaVersion: 1, kind: 'executor-cli', startedAt: '2030-01-01T00:00:00Z',
+    }), { mode: 0o600 });
+    await expectFailure('no controller or executor');
+    await writeFile(path.join(configDir, 'runtime.json'), 'malformed');
+    await socket('controller');
+    expect((await setupRuntime()).code).toBe(0);
+    expect((await state()).runtime).toBe('controller');
+  });
+
+  test('two sockets require a choice even when one may be stale', async () => {
+    const executor = await socket('executor');
+    await rename(executor, executor + '.stale');
+    listeners.pop()!.stop(true);
+    await rename(executor + '.stale', executor);
+    await socket('controller');
+    await expectFailure('--runtime controller or --runtime executor');
+    expect(await statusRoles()).toEqual([]);
+    env.GARCON_RUNTIME = 'executor';
+    expect((await setupRuntime('--runtime', 'controller')).code).toBe(0);
+    expect(await statusRoles()).toEqual(['controller']);
+    expect((await state()).runtime).toBe('controller');
+  });
+
+  test.each(['file', 'symlink', 'directory symlink', 'directory mode', 'socket mode'])(
+    'auto rejects an invalid sibling without repairing it (%s), explicit runtime ignores it', async kind => {
+      const valid = await socket('executor');
+      const dir = path.join(configDir, '.ipc');
+      const file = path.join(dir, 'cli.sock');
+      if (kind === 'directory symlink') {
+        await symlink(path.dirname(valid), dir);
+      } else if (kind === 'socket mode') {
+        await chmod(await socket('controller'), 0o644);
+      } else {
+        await mkdir(dir, { mode: 0o700 });
+        if (kind === 'directory mode') await chmod(dir, 0o755);
+        else if (kind === 'file') await writeFile(file, '', { mode: 0o600 });
+        else if (kind === 'symlink') await symlink(valid, file);
+      }
+      await expectFailure(dir);
+      if (kind === 'socket mode') expect((await stat(file)).mode & 0o777).toBe(0o644);
+      if (kind === 'directory mode') expect((await stat(dir)).mode & 0o777).toBe(0o755);
+      env.GARCON_RUNTIME = 'executor';
+      expect((await setupRuntime()).code).toBe(0);
+      expect(await statusRoles()).toEqual(['executor']);
+    });
+
+  test.each(['auto', 'controller'])('failed %s status stops setup without retrying another role', async role => {
+    await socket('controller');
+    settings.failRuntime = role;
+    await mock();
+    await expectFailure('Garcon status failed', '--runtime', 'auto');
+    expect(await statusRoles()).toEqual(role === 'auto' ? ['auto'] : ['auto', 'controller']);
+  });
+
+  test('a failed explicit selection never tries the other available role', async () => {
+    await socket('executor');
+    settings.failRuntime = 'controller';
+    await mock();
+    await expectFailure('Garcon status failed', '--runtime', 'controller');
+    expect(await statusRoles()).toEqual(['controller']);
+  });
+
+  test('auto refuses a role change during CLI validation', async () => {
+    await socket('controller');
+    await mkdir(path.join(configDir, 'executor'));
+    settings.moveEndpoint = true;
+    await mock();
+    await expectFailure('endpoint changed');
+    expect(await statusRoles()).toEqual(['auto']);
+  });
+
+  test('reruns keep the pin through ambiguity and failure even with a different environment', async () => {
+    await socket('controller');
+    expect((await setupRuntime()).code).toBe(0);
+    const saved = await state();
+    await socket('executor');
+    env.GARCON_RUNTIME = 'executor';
+    expect((await setupRuntime('--runtime', 'auto')).code).toBe(0);
+    settings.failRuntime = 'controller';
+    await mock();
+    expect((await setupRuntime()).code).not.toBe(0);
+    expect((await setupRuntime('--runtime', 'executor')).code).not.toBe(0);
+    expect(await statusRoles()).toEqual(['auto', 'controller', 'controller', 'controller']);
+    expect(await state()).toEqual(saved);
+  });
+});
 
 describe('setup selection', () => {
-  test.each([
-    [undefined, '2026-11-14T00:00:00Z', 'executor'],
-    ['2026-11-14T00:00:00Z', undefined, 'controller'],
-    ['2026-11-14T00:00:00Z', '2026-11-14T01:00:00Z', 'executor'],
-    ['2026-11-14T01:00:00Z', '2026-11-14T00:00:00Z', 'controller'],
-    ['2026-11-14T00:00:00Z', '2026-11-14T00:00:00Z', 'controller'],
-  ])('auto selects the newest role, controller on ties: %s / %s', async (controller, executor, expected) => {
-    await rm(teamDir, { recursive: true });
-    if (controller) await runtimeFile('controller', controller);
-    if (executor) await runtimeFile('executor', executor);
-    env.GARCON_RUNTIME = '';
-    expect((await init(leadId, ['--garcon-path', path.join(root, 'repo')])).code).toBe(0);
-    expect((await state()).runtime).toBe(expected);
-    expect((await calls()).some(c => c.command === 'status' && c.args[3] === 'auto')).toBe(true);
-  });
-
-  test.each(['symlink', 'permissions', 'directory', 'oversized', 'schema', 'kind', 'timestamp', 'null'])('auto refuses an invalid older sibling: %s', async kind => {
-    await rm(teamDir, { recursive: true });
-    const file = await runtimeFile('controller', '2026-11-14T00:00:00Z');
-    await runtimeFile('executor', '2026-11-14T01:00:00Z');
-    if (kind === 'permissions') await chmod(file, 0o644);
-    else if (kind === 'symlink') {
-      const target = path.join(root, 'other-runtime.json');
-      await copyFile(file, target);
-      await rm(file);
-      await symlink(target, file);
-    } else if (kind === 'directory') {
-      await rm(file);
-      await mkdir(file);
-    } else if (kind === 'oversized') await writeFile(file, ' '.repeat(16_385));
-    else {
-      const descriptor = JSON.parse(await readFile(file, 'utf8'));
-      if (kind === 'schema') descriptor.schemaVersion = 2;
-      if (kind === 'kind') descriptor.kind = 'executor-cli';
-      if (kind === 'timestamp') descriptor.startedAt = 0;
-      await writeFile(file, JSON.stringify(kind === 'null' ? null : descriptor));
-    }
-    const result = await init(leadId, ['--garcon-path', path.join(root, 'repo'), '--runtime', 'auto']);
-    expect(result.code).not.toBe(0);
-    expect(result.err).toContain(file);
-    if (kind === 'permissions') expect((await stat(file)).mode & 0o777).toBe(0o644);
-  });
-
   test('blank explicit selectors fail before writes; empty environment config defaults to HOME', async () => {
     const fresh = path.join(root, 'uninitialized');
     for (const flag of ['--config-dir', '--runtime', '--garcon-path']) {

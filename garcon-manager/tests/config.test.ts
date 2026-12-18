@@ -47,6 +47,30 @@ describe('configuration', () => {
     }
   });
 
+  test('agy-allow round-trips native rules for one-shot aliases and inherited profiles', () => {
+    const rules = ['command(git status)', 'command(regex:git (diff|log) -n [0-9]{1,2})', 'read_file(/path with spaces)'];
+    for (const spec of ['neon:xhigh', 'inherit']) {
+      const parsed = parseConfig('[spec-alias]\nneon=agy:gemini-4-neon\n' + config.replace('inherit', spec)
+        + 'one-shot=true\nagy-allow=' + JSON.stringify(rules) + '\n');
+      expect(parsed.profiles.get('default')?.['agy-allow']).toEqual(rules);
+      expect(parseConfig(formatConfig(parsed))).toEqual(parsed);
+    }
+  });
+
+  test('agy-allow rejects malformed rules, arbitrary settings and incompatible profiles', () => {
+    const agy = config.replace('inherit', 'agy:model:default');
+    for (const value of ['bad', '{}', 'null', '{"allow":["command(*)"]}', '[1]', '[""]', '["command"]',
+      '["unknown(foo)"]', '["command( )"]', '["command(git\\nstatus)"]', '["command(git\\u0000)"]']) {
+      expect(() => parseConfig(agy + 'one-shot=true\nagy-allow=' + value + '\n')).toThrow('agy-allow');
+    }
+    const field = 'agy-allow=["command(git status)"]\n';
+    expect(() => parseConfig(agy + field)).toThrow('Antigravity one-shot');
+    expect(() => parseConfig(config.replace('inherit', 'claude:model:high') + 'one-shot=true\n' + field))
+      .toThrow('Antigravity one-shot');
+    expect(() => parseConfig(field + agy)).toThrow('unknown config key');
+    expect(() => parseConfig(agy + 'one-shot=true\n' + field + field)).toThrow('duplicate');
+  });
+
   test('inline profile prompts reject NUL and excessive bytes', () => {
     for (const prompt of ['text\0binary', 'a'.repeat(48 * 1024 + 1)]) {
       expect(() => parseConfig(`[profile:default]\nspec=inherit\nprompt=${prompt}\n`)).toThrow('prompt must contain no NUL');

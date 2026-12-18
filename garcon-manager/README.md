@@ -16,6 +16,12 @@ From this directory, setup takes the manager's current chat ID:
 ./garcon-manager-setup "$MANAGER_CHAT_ID"
 ```
 
+On first setup, `--config-dir` and `--runtime` override `GARCON_CONFIG_DIR` and `GARCON_RUNTIME` (defaults `~/.garcon` and `auto`). Automatic selection requires exactly one private Unix socket under the config root, either `.ipc/cli.sock` (controller) or `executor/.ipc/cli.sock` (executor). Garcon requires an owner-only IPC directory (0700), socket (0600), and a full socket path of at most 103 bytes. Leftover `runtime.json` files are ignored.
+
+If both sockets exist, even if one is stale, choose `--runtime controller` or `--runtime executor`. An explicit role uses only its own endpoint. If neither exists, check the config root or start the intended runtime. Setup checks the manager chat through Garcon before saving the role. Reruns reuse the saved role even with `--runtime auto` or a changed environment. A conflicting explicit role or failed status check stops setup without switching roles.
+
+Setup keeps the saved CLI path while it exists. If a standalone binary moves or its symlink breaks, rerun setup with the new `garcon-cli` on `PATH`. Setup verifies the replacement with `--version` and checks the same manager chat on the pinned runtime before saving the new path. Repository entry points stay bound to the selected repository. An existing binary that fails to run or connect does not trigger rediscovery.
+
 Agent-driven setup must obtain that ID through the fresh-disclosure procedure in [SKILL.md](SKILL.md#setup-and-recovery), rather than guessing it from host state. Setup prints the exact launcher paths. The variables below stand for those printed paths; setup does not export shell variables.
 
 ```bash
@@ -74,7 +80,7 @@ Setup/import still need an initial chat-ID binding. Routine messaging and inspec
 | [garcon-manager-setup](garcon-manager-setup) | Small Bun entrypoint that dispatches `init`. |
 | [lib/main.ts](lib/main.ts) | Command validation, CLI binding, state persistence, launcher generation, lifecycle, messages, and inspection. |
 | [lib/config.ts](lib/config.ts) | Profile/spec parsing and serialization, aliases, descriptions, and prompt-file loading. |
-| [lib/native.ts](lib/native.ts) | Direct native CLI adapters, Amp-style isolation, and final-response extraction. |
+| [lib/native.ts](lib/native.ts) | Direct native CLI adapters, isolation, and final-response extraction for one-shots. |
 | [defaults.conf](defaults.conf) | Initial shared seed; each manager receives its own preserved copy. |
 | [prompts/](prompts/) | Optional common instructions and role-specific agent prompts. |
 | [tests/config.test.ts](tests/config.test.ts) | Configuration and input-validation tests. |
@@ -107,13 +113,15 @@ No separate messaging daemon or queue is implemented. Both message directions, i
 
 ## One-Shot Execution
 
-Profiles opt in with `one-shot=true`, default false. Profile commands expose `--one-shot` / `--persistent`; `add-agent` keeps the same label/task interface in both modes. One-shots use Garcon-Amp's direct native launch and final-response patterns, implemented locally rather than depending on Amp's role-launcher installation. Native specs and supported effort values are documented in [config.md](config.md#one-shot-profiles).
+Profiles opt in with `one-shot=true`, default false. Profile commands expose `--one-shot` / `--persistent`; `add-agent` keeps the same label/task interface in both modes. Manager launches one-shots with its own native adapters. They have no Garcon chat or dependency on Garcon-Amp. Native specs and supported effort values are documented in [config.md](config.md#one-shot-profiles).
 
 `startMember()` validates the native spec, executable, local project, and prompt before reserving the label. A routed Garcon selection cannot be inherited into native execution. The saved record has a run UUID but no invented Garcon chat, tag, or turn receipt; its context explicitly identifies launcher-host/native-CLI execution. It remains an active roster member after completion, and the label is never freed.
 
 `startOneShot()` writes private request/run files, installs an optional progress reply script, saves the roster reservation, and detaches a worker under a per-run `flock`. The worker tolerates brief lock probes while claiming the run, then records its claim before invoking a native process. Startup waits only for that claim, not completion. A launch that cannot be confirmed remains reserved and must never be relaunched. Native execution happens in an opaque run directory, with the project path supplied as task context. Role/COMMON instructions use native system/policy input where supported; Antigravity print receives them before the assignment in its single stdin message. The worker never rewrites the roster, so concurrent profile or description edits are not overwritten.
 
 Native adapters use Codex's last-message file (with event fallback), Claude/Pi print output, Antigravity's terminal print result, and an identity-validated OpenCode export's final completed assistant message. Antigravity works with the transparent CCP print launcher or standalone `agy`; it does not retry through another account or open ACP. Pi and OpenCode discard enclosing session environment variables; Codex skill discovery skips dangling symlinks. Logs and the full response remain private local artifacts. After storing success or failure, the worker makes one styled, journaled callback attempt. `reply=false` suppresses only the optional progress/question launcher, which otherwise requires both a running phase and a held worker lock; final delivery is unconditional. Oversized or NUL-bearing responses produce a bounded notification pointing to the retained full result rather than being silently truncated or resent in pieces.
+
+An Antigravity one-shot profile can specify [`agy-allow` rules](config.md#antigravity-tool-permissions). Manager snapshots these with the launch request and supplies them to that print process using `--settings`. Without rules the launcher leaves native permissions unchanged. A reported denial still fails the run.
 
 `wait-agent LABEL` waits without the roster lock. Garcon mode polls a complete identity-matching status snapshot for no processing, queue entries, steering entry, or pause. One-shot mode waits until both native execution and the callback attempt have settled and the worker releases its run lock. A fresh read after acquiring the free lock avoids mistaking a stale pre-completion snapshot for a dead worker. A released lock with nonterminal run state means unresolved execution, not idle or permission to restart. `--timeout-ms` bounds waiting without terminating anything; idleness is a point-in-time observation, not proof of successful work.
 

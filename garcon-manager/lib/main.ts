@@ -1,10 +1,9 @@
 import path from 'node:path';
-import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
-import { brief, formatConfig, loadProfile, name, parseConfig, parseSpec, readPromptFile, type Profile, type Spec } from './config.ts';
+import { brief, formatConfig, loadProfile, name, parseAgyAllow, parseConfig, parseSpec, readPromptFile, type Profile, type Spec } from './config.ts';
 import { resolveNativeBinary, runNative, type NativeRequest } from './native.ts';
 
 const skillPath = path.resolve(import.meta.dir, '..');
@@ -36,7 +35,8 @@ Generated chat-scoped launchers:
   garcon-cli <ordinary CLI arguments>
 
 Profile flags: --spec SPEC, --omit-common|--include-common, --enable-reply|--disable-reply,
-               --one-shot|--persistent.
+               --one-shot|--persistent, --agy-allow JSON.
+Antigravity one-shots accept --agy-allow '["command(git status)"]'. Use '[]' to clear.
 New profiles default to spec=inherit. Profile changes affect future additions only.
 add-agent starts a Garcon child or an async native harness for one-shot profiles.
 wait-agent waits for current idleness; team wait waits for a recorded Garcon turn.
@@ -184,6 +184,7 @@ interface ProfileChanges {
   omitCommon?: boolean;
   reply?: boolean;
   oneShot?: boolean;
+  agyAllow?: string;
 }
 
 async function changeProfile(stateFile: string, action: string, profileName: string, changes: ProfileChanges) {
@@ -224,6 +225,11 @@ async function changeProfile(stateFile: string, action: string, profileName: str
   if (changes.omitCommon !== undefined) profile['omit-common'] = changes.omitCommon ? 'true' : 'false';
   if (changes.reply !== undefined) profile.reply = changes.reply ? 'true' : 'false';
   if (changes.oneShot !== undefined) profile['one-shot'] = changes.oneShot ? 'true' : 'false';
+  if (changes.agyAllow !== undefined) {
+    const rules = parseAgyAllow(changes.agyAllow);
+    if (rules.length) profile['agy-allow'] = rules;
+    else delete profile['agy-allow'];
+  }
   if (changes.spec !== undefined) parseSpec(changes.spec, config.aliases, profile['one-shot'] === 'true');
   config.profiles.set(profileName, profile);
   const source = formatConfig(config);
@@ -284,40 +290,55 @@ async function discoverCli(root?: string): Promise<string[]> {
   throw new Error('Garcon CLI not found; ask for its repository path and use --garcon-path');
 }
 
+async function singleEndpoint(configDir: string) {
+  const root = await realpath(configDir);
+  const uid = process.geteuid!();
+  const maxPathBytes = 103;
+  let selected: { runtime: State['runtime']; dev: number; ino: number } | undefined;
+  let skippedLongPath = false;
+  for (const runtime of ['controller', 'executor'] as const) {
+    const dir = path.join(root, runtime === 'controller' ? '.ipc' : 'executor/.ipc');
+    const file = path.join(dir, 'cli.sock');
+    // Garcon ignores an overlong sibling when the other role has a usable path.
+    if (Buffer.byteLength(file) > maxPathBytes) {
+      skippedLongPath = true;
+      continue;
+    }
+    try {
+      const directory = await lstat(dir);
+      if (!directory.isDirectory() || directory.uid !== uid || (directory.mode & 0o7777) !== 0o700) {
+        throw new Error(`expected an owned IPC directory with mode 0700: ${dir}`);
+      }
+      const socket = await lstat(file);
+      if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o7777) !== 0o600) {
+        throw new Error(`expected an owned IPC socket with mode 0600: ${file}`);
+      }
+      if (selected) {
+        throw new Error('both controller and executor endpoints are present; select --runtime controller or --runtime executor');
+      }
+      selected = { runtime, dev: socket.dev, ino: socket.ino };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  if (selected) return selected;
+  if (skippedLongPath) {
+    throw new Error(`CLI socket path exceeds ${maxPathBytes} bytes; use a shorter --config-dir`);
+  }
+  throw new Error('no controller or executor CLI endpoint is present; start the intended runtime or check --config-dir');
+}
+
 async function resolveRuntime(configDir: string, requested: string, cli: string[], leadId: string): Promise<State['runtime']> {
   if (requested === 'controller' || requested === 'executor') return requested;
   if (requested !== 'auto') throw new Error('runtime must be controller, executor, or auto');
-  // Let Garcon validate both descriptors before pinning one role; do not bypass its auto trust checks.
-  await json({ cli, configDir, runtime: 'auto' }, ['status', leadId, '--messages', '0']);
-  let selected: { runtime: State['runtime']; startedAt: number } | undefined;
-  for (const runtime of ['controller', 'executor'] as const) {
-    const file = path.join(configDir, runtime === 'executor' ? 'executor/runtime.json' : 'runtime.json');
-    if (!await exists(file)) continue;
-    let handle;
-    try {
-      handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const info = await handle.stat();
-      if (!info.isFile() || info.size > 16_384 || info.uid !== process.getuid!() || (info.mode & 0o077)) {
-        throw new Error('expected an owner-only regular file of at most 16 KiB');
-      }
-      const descriptor = JSON.parse(await handle.readFile('utf8'));
-      if (!descriptor || Array.isArray(descriptor) || descriptor.schemaVersion !== 1
-        || typeof descriptor.startedAt !== 'string'
-        || (runtime === 'executor' ? descriptor.kind !== 'executor-cli'
-          : descriptor.kind !== undefined || typeof descriptor.workspaceDir !== 'string' || !descriptor.workspaceDir.trim())) {
-        throw new Error('invalid schema, runtime kind, or timestamp');
-      }
-      const startedAt = Date.parse(descriptor.startedAt);
-      if (!Number.isFinite(startedAt)) throw new Error('invalid timestamp');
-      if (!selected || startedAt > selected.startedAt) selected = { runtime, startedAt };
-    } catch (error) {
-      throw new Error(`invalid runtime descriptor ${file}: ${(error as Error).message}`);
-    } finally {
-      await handle?.close();
-    }
+  // Status JSON omits the selected role. Require the same sole socket across Garcon's auto validation.
+  const before = await singleEndpoint(configDir);
+  await parentStatus({ cli, configDir, runtime: 'auto', chatId: leadId });
+  const after = await singleEndpoint(configDir);
+  if (before.runtime !== after.runtime || before.dev !== after.dev || before.ino !== after.ino) {
+    throw new Error('Garcon CLI endpoint changed during setup; retry setup');
   }
-  if (!selected) throw new Error('no Garcon runtime found; start Garcon before setup');
-  return selected.runtime;
+  return before.runtime;
 }
 
 function inheritedSpec(chat: any): Spec {
@@ -347,7 +368,7 @@ function inheritedSpec(chat: any): Spec {
   return spec;
 }
 
-async function parentStatus(state: State) {
+async function parentStatus(state: Connection & { chatId: string }) {
   const status = await json(state, ['status', state.chatId, '--messages', '0']);
   if (status.chat?.id !== state.chatId) throw new Error('parent status identity mismatch');
   const chat = status.chat;
@@ -702,6 +723,8 @@ Manage types: team add-profile NAME (--prompt-file PATH|--stdin), team modify-pr
 team remove-profile NAME. Profile flags: --spec SPEC, --omit-common|--include-common,
 --enable-reply|--disable-reply. New profiles default to spec=inherit.
 Use --one-shot on profile commands for async native CLI runs; --persistent restores Garcon chats.
+Only set --agy-allow JSON with user authorization. It replaces the Antigravity one-shot profile's
+session permission rules. Use '[]' to clear them. See config.md for the rule format.
 Start: add-agent LABEL --description 'Brief responsibility' [--profile NAME] [--enable-reply|--disable-reply] --stdin
 Pass a complete task via stdin. Acceptance is not completion.
 Message: team message LABEL --stdin (starts a turn or steers active work)
@@ -761,6 +784,9 @@ async function startMember(stateFile: string, state: State, label: string,
   const executor = parent.executorId ?? 'local';
   let nativeBinary: string | undefined;
   if (profile.oneShot) {
+    if (profile.agyAllow?.length && spec.agent !== 'antigravity') {
+      throw new Error('agy-allow requires an Antigravity one-shot agent');
+    }
     if (profile.spec === 'inherit') {
       if (spec.provider || spec.endpoint || spec.protocol) throw new Error('one-shot cannot inherit a Garcon API route; choose an explicit native spec');
       let model = spec.model;
@@ -809,7 +835,9 @@ ${assignment}
     throw new Error('combined prompt exceeds 48 KiB');
   }
   if (profile.oneShot) {
-    await startOneShot(stateFile, state, member, { spec, binary: nativeBinary!, projectPath: parent.projectPath, policy, prompt });
+    await startOneShot(stateFile, state, member, {
+      spec, binary: nativeBinary!, projectPath: parent.projectPath, policy, prompt, agyAllow: profile.agyAllow,
+    });
     return;
   }
   const args = ['start-async', '--cwd', parent.projectPath, '--executor', executor,
@@ -1369,7 +1397,7 @@ export async function main(argv: string[], locked = false) {
       description: { type: 'string' }, profile: { type: 'string' }, stdin: { type: 'boolean' },
       from: { type: 'string' }, 'enable-reply': { type: 'boolean' }, 'disable-reply': { type: 'boolean' },
       'from-agent': { type: 'string' }, 'allow-handoff-fork': { type: 'boolean' },
-      spec: { type: 'string' }, 'prompt-file': { type: 'string' },
+      spec: { type: 'string' }, 'prompt-file': { type: 'string' }, 'agy-allow': { type: 'string' },
       'omit-common': { type: 'boolean' }, 'include-common': { type: 'boolean' },
       'one-shot': { type: 'boolean' }, persistent: { type: 'boolean' }, 'timeout-ms': { type: 'string' },
       all: { type: 'boolean' }, json: { type: 'boolean' }, force: { type: 'boolean' },
@@ -1382,13 +1410,15 @@ export async function main(argv: string[], locked = false) {
       throw new Error('this launcher is state-bound; --state overrides are not allowed');
     }
     const [action, target] = positionals;
+    const profileFlags = ['spec', 'prompt-file', 'stdin', 'omit-common', 'include-common', 'enable-reply',
+      'disable-reply', 'one-shot', 'persistent', 'agy-allow'];
     const allowed: Record<string, string[]> = {
       init: ['config-dir', 'runtime', 'garcon-path'],
       'add-agent': ['description', 'profile', 'stdin', 'enable-reply', 'disable-reply'],
       'add-existing': ['description', 'from', 'enable-reply', 'disable-reply'], 'remove-agent': ['force'],
       'fork-agent': ['description', 'from', 'from-agent', 'stdin', 'enable-reply', 'disable-reply', 'allow-handoff-fork'],
-      'add-profile': ['spec', 'prompt-file', 'stdin', 'omit-common', 'include-common', 'enable-reply', 'disable-reply', 'one-shot', 'persistent'],
-      'modify-profile': ['spec', 'prompt-file', 'stdin', 'omit-common', 'include-common', 'enable-reply', 'disable-reply', 'one-shot', 'persistent'],
+      'add-profile': profileFlags,
+      'modify-profile': profileFlags,
       'remove-profile': [],
       message: ['stdin'], reply: ['stdin'], onboard: [],
       status: [], export: [], wait: [],
@@ -1425,8 +1455,7 @@ export async function main(argv: string[], locked = false) {
       if (action === 'add-profile' && !values.stdin && values['prompt-file'] === undefined) {
         throw new Error('add-profile requires --prompt-file or --stdin');
       }
-      if (action === 'modify-profile' && !values.stdin && values['prompt-file'] === undefined
-        && values.spec === undefined && reply === undefined && omitCommon === undefined && oneShot === undefined) {
+      if (action === 'modify-profile' && !profileFlags.some(flag => Object.hasOwn(values, flag))) {
         throw new Error('modify-profile requires at least one change');
       }
     }
@@ -1553,6 +1582,16 @@ export async function main(argv: string[], locked = false) {
         || (values.runtime && values.runtime !== 'auto' && values.runtime !== state.runtime))) {
         throw new Error('existing setup preserves its CLI/runtime; do not silently switch authority');
       }
+      if (existing && state.cli.length === 1 && path.isAbsolute(state.cli[0])) {
+        try {
+          await stat(state.cli[0]);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          const binary = Bun.which('garcon-cli');
+          if (!binary) throw new Error(`saved CLI missing at ${state.cli[0]} and garcon-cli not found on PATH`);
+          state.cli = [binary];
+        }
+      }
       const version = await run(state, ['--version']);
       if (version.code !== 0) throw new Error('Garcon CLI verification failed');
       await parentStatus(state);
@@ -1566,6 +1605,7 @@ export async function main(argv: string[], locked = false) {
     if (['add-profile', 'modify-profile', 'remove-profile'].includes(action)) {
       await changeProfile(stateFile, action, name(target, 'profile'), {
         spec: values.spec, promptFile: values['prompt-file'], stdin: values.stdin, omitCommon, reply, oneShot,
+        agyAllow: values['agy-allow'],
       });
       return;
     }
@@ -1590,7 +1630,8 @@ export async function main(argv: string[], locked = false) {
         const omission = profile['omit-common'] === 'true' ? '\tomit-common=true' : '';
         const replies = profile.reply === 'false' ? '\treply=false' : '';
         const mode = profile['one-shot'] === 'true' ? '\tone-shot=true' : '';
-        console.log(`${label}${label === config.defaultProfile ? ' (default)' : ''}\t${profile.spec}\t${profile.prompt ?? `file: ${profile['prompt-file']}`}${omission}${replies}${mode}`);
+        const allow = profile['agy-allow'] ? '\tagy-allow=' + JSON.stringify(profile['agy-allow']) : '';
+        console.log(`${label}${label === config.defaultProfile ? ' (default)' : ''}\t${profile.spec}\t${profile.prompt ?? `file: ${profile['prompt-file']}`}${omission}${replies}${mode}${allow}`);
       }
       return;
     }

@@ -91,11 +91,34 @@ Native specs are `codex:MODEL:EFFORT`, `claude:MODEL:EFFORT`, `agy:MODEL:EFFORT`
 
 Native executables need authentication on the launcher host. One-shots use private invocation directories. They are not launched via `garcon-cli`; Garcon is used for the manager snapshot and final delivery. There is no runtime dependency on the Garcon-Amp skill. Native execution uses local CLI tool access, not inherited Garcon permissions or remote execution, and requires the project directory to exist on this host.
 
-For Antigravity one-shots, `GARCON_ANTIGRAVITY_BINARY` pins the executable (for example, `$HOME/bin/agy`, not the bare `ccp` router). Otherwise the manager prefers the `agy` launcher beside `ccp` on PATH if both resolve to the same executable, then uses `agy` on PATH. A wrapper failure never triggers an unmanaged retry. Print mode sends one user message on stdin, adds the manager's project with `--add-dir`, disables slash-command expansion, and returns only the final response. AgY may retain native conversation history and load its own settings. Headless runs cannot ask for approval; a reported tool denial fails the one-shot. Configure the needed permissions on the selected profile rather than relying on an automatic bypass.
+For Antigravity one-shots, `GARCON_ANTIGRAVITY_BINARY` pins the executable (for example, `$HOME/bin/agy`, not the bare `ccp` router). Otherwise the manager prefers the `agy` launcher beside `ccp` on PATH if both resolve to the same executable, then uses `agy` on PATH. A wrapper failure never triggers an unmanaged retry. Print mode sends one user message on stdin, adds the manager's project with `--add-dir`, disables slash-command expansion, and returns only the final response. AgY may retain native conversation history and load its own settings. Headless runs cannot ask for approval; a reported tool denial fails the one-shot. See [Antigravity tool permissions](#antigravity-tool-permissions) for opt-in rules.
 
 `spec=inherit` requires a compatible native manager selection without a Garcon API-provider/endpoint/protocol route. Native Pi/OpenCode `provider/model` selections are converted to native provider/model arguments. Garcon's `none` reasoning mode becomes Pi `off` or the default for the other harnesses. Inherited `max` matches Garcon's adapters: Pi uses `xhigh`; Codex preserves `max` on Garcon's recognized max-capable models and otherwise uses `xhigh`. Explicit native specs are not remapped. Inherited `ultra` is rejected; choose an explicitly authorized native effort/variant instead. Explicit OpenCode variant names remain unrestricted. Routed inheritance and profile-level `provider`/`endpoint` overrides are rejected rather than silently switching authority. Native CLI configuration can still affect its own provider credentials and endpoints.
 
 Every one-shot launch requires a unique roster label, permanently reserved even after success, failure, or removal. Final responses always return automatically; `reply=false` only disables progress/questions. One-shots cannot be resumed or messaged. `wait-agent LABEL [--timeout-ms N]` works for both modes. A failed callback retains the result and journal without resending; use `team status` and `team export` to inspect it. Final responses that exceed 61,440 bytes generate a bounded notification with the full result location.
+
+### Antigravity tool permissions
+
+Only Antigravity one-shot profiles accept `agy-allow`. Set it to a JSON array of user-approved [Antigravity permission rules](https://antigravity.google/docs/permissions/). For example, a profile for inspecting Git status could use these settings.
+
+```ini
+[profile:git-check]
+one-shot=true
+spec=agy:gemini-4-neon:xhigh
+prompt=Check the working tree and report the result.
+agy-allow=["command(git status)"]
+```
+
+Both profile commands accept the same JSON. Each update replaces the entire list for future runs. Omitting the flag preserves it. Use `[]` to clear the list, including when switching to a different agent or persistent mode.
+
+```bash
+"$TEAM" modify-profile git-check --agy-allow '["command(git status)","command(git diff --stat)"]'
+"$TEAM" modify-profile git-check --agy-allow '[]'
+```
+
+Manager validates the action name and nonblank target, then passes the list as `permissions.allow` through AgY's session-only `--settings` option. It never edits native settings. With `spec=inherit`, the manager must resolve to Antigravity before a label can be reserved. Without rules, Manager omits `--settings`.
+
+AgY decides whether a rule matches. On POSIX, command rules can match a prefix, including commands with additional arguments. Use narrow rules and avoid wildcards. Native ask and deny rules can still block a command in [headless mode](https://antigravity.google/docs/cli/headless/). Keep secrets out of rules because they appear in `team profiles` and the launch arguments.
 
 ## Bundled Profiles
 

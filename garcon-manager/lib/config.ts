@@ -19,6 +19,7 @@ export interface Profile {
   'prompt-file'?: string;
   'omit-common'?: 'true' | 'false';
   'one-shot'?: 'true' | 'false';
+  'agy-allow'?: string[];
   reply?: 'true' | 'false';
   provider?: string;
   endpoint?: string;
@@ -115,6 +116,23 @@ export function parseSpec(value: string, aliases = new Map<string, string>(), on
   return { agent, model, ...(effort === 'default' ? {} : { effort }) };
 }
 
+export function parseAgyAllow(value: string): string[] {
+  let rules: unknown;
+  try {
+    rules = JSON.parse(value);
+  } catch {
+    throw new Error('agy-allow must be a JSON array of permission rules');
+  }
+  if (!Array.isArray(rules)) throw new Error('agy-allow must be a JSON array of permission rules');
+  const pattern = /^(?:command|read_file|write_file|read_url|execute_url|mcp|unsandboxed)\((.+)\)$/u;
+  for (const rule of rules) {
+    if (typeof rule !== 'string' || /[\x00-\x1f\x7f]/.test(rule) || !pattern.exec(rule)?.[1].trim()) {
+      throw new Error('agy-allow requires Antigravity action(target) strings with nonblank targets');
+    }
+  }
+  return rules;
+}
+
 export function parseConfig(source: string): Config {
   const sections = new Map<string, Map<string, string>>([['', new Map()]]);
   let section = sections.get('')!;
@@ -153,7 +171,7 @@ export function parseConfig(source: string): Config {
   for (const [key, values] of sections) {
     if (!key.startsWith('profile:')) continue;
     for (const field of values.keys()) {
-      if (!['spec', 'prompt', 'prompt-file', 'omit-common', 'one-shot', 'reply', 'provider', 'endpoint'].includes(field)) {
+      if (!['spec', 'prompt', 'prompt-file', 'omit-common', 'one-shot', 'agy-allow', 'reply', 'provider', 'endpoint'].includes(field)) {
         throw new Error(`unknown profile key: ${field}`);
       }
     }
@@ -171,6 +189,13 @@ export function parseConfig(source: string): Config {
     }
     if (profile['prompt-file']) validatePromptPath(profile['prompt-file']);
     const spec = parseSpec(profile.spec, aliases, profile['one-shot'] === 'true');
+    const allow = values.get('agy-allow');
+    if (allow !== undefined) {
+      if (profile['one-shot'] !== 'true' || (spec !== 'inherit' && spec.agent !== 'antigravity')) {
+        throw new Error(`${key}: agy-allow requires an Antigravity one-shot profile`);
+      }
+      profile['agy-allow'] = parseAgyAllow(allow);
+    }
     if (profile['one-shot'] === 'true' && (profile.provider || profile.endpoint)) {
       throw new Error(`${key}: one-shot profiles use native CLI authentication, not Garcon provider/endpoint overrides`);
     }
@@ -202,7 +227,8 @@ export function formatConfig(config: Config): string {
   }
   for (const [profileName, profile] of config.profiles) {
     lines.push(`[profile:${profileName}]`);
-    for (const [key, value] of Object.entries(profile)) {
+    for (const [key, setting] of Object.entries(profile)) {
+      const value = Array.isArray(setting) ? JSON.stringify(setting) : setting;
       if (/[\r\n]/.test(value)) throw new Error('config values must be single-line; use --stdin for multiline prompts');
       lines.push(`${key}=${value}`);
     }
@@ -227,7 +253,10 @@ export async function loadProfile(configPath: string, selected?: string) {
     if (profile.provider) spec.provider = profile.provider;
     if (profile.endpoint) spec.endpoint = profile.endpoint;
   }
-  return { profileName, spec, prompt, oneShot, omitCommon: profile['omit-common'] === 'true', reply: profile.reply !== 'false' };
+  return {
+    profileName, spec, prompt, oneShot, agyAllow: profile['agy-allow'],
+    omitCommon: profile['omit-common'] === 'true', reply: profile.reply !== 'false',
+  };
 }
 
 export async function readPromptFile(file: string): Promise<string> {
